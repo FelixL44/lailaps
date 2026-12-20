@@ -1,0 +1,28 @@
+{
+  "generator_seed": 20270131,
+  "total_files": 3000,
+  "unique_blake3_blobs": 3000,
+  "total_queries": 120,
+  "splits": {
+    "dev": 30,
+    "test": 90
+  },
+  "primary_slices": {
+    "cross_lingual": 20,
+    "opaque_name": 20,
+    "scans_and_doc_photos": 20,
+    "photos_visual": 20,
+    "temporal_and_geo": 20,
+    "exact_nav": 20
+  },
+  "formats": {
+    "digital_pdf": 879,
+    "docx": 314,
+    "text": 735,
+    "xlsx": 104,
+    "pptx": 104,
+    "scan_pdf": 13,
+    "doc_photo": 10,
+    "visual_photo": 841
+  }
+}

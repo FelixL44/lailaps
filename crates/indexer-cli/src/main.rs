@@ -6,11 +6,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use indexer_core::{
     compute_blake3_hex, enforce_offline_runtime, verify_all_artifacts, verify_ciphertext_on_disk,
     verify_offline_env, ChunkInput, ContentBlobInput, EncryptedStore, FileRecordInput,
     RuntimePaths, PINNED_ARTIFACTS,
+};
+use indexer_eval::{
+    load_queries_jsonl, render_markdown_report, run_evaluation, CorpusHashIndex, EvalRunConfig,
+    FilenameProbeSystem, NullSearchSystem, OracleSearchSystem, SearchSystem, SplitSelection,
 };
 use indexer_ipc::{send_request, serve_local_ipc, DaemonStatus, IpcRequest, IpcResponse};
 use indexer_os::{
@@ -79,6 +83,47 @@ enum Commands {
         #[arg(long)]
         expect_network_blocked: bool,
     },
+    /// Run the leak-free evaluation harness against a `.jsonl` query set and corpus directory.
+    Eval {
+        /// Path to `queries.jsonl` (e.g. `eval/public/queries.jsonl` or `eval/personal/queries.jsonl`).
+        #[arg(long)]
+        queries: PathBuf,
+        /// Root directory of the evaluated file/photo corpus.
+        #[arg(long)]
+        corpus: PathBuf,
+        /// Retrieval stage to evaluate (`oracle`, `null`, `filename-probe`; `B0`–`S7` added in FEL-197+).
+        #[arg(long, value_enum, default_value_t = EvalStageArg::Oracle)]
+        stage: EvalStageArg,
+        /// Dataset split to evaluate (`dev` by default; `test` is frozen per AGENTS.md Rule 4).
+        #[arg(long, value_enum, default_value_t = EvalSplitArg::Dev)]
+        split: EvalSplitArg,
+        /// Explicit override required to evaluate the frozen `test` split for official ablation runs.
+        #[arg(long)]
+        unlock_frozen_test_split: bool,
+        /// Optional dataset label for reports (auto-detected from path if omitted).
+        #[arg(long)]
+        dataset_name: Option<String>,
+        /// Write deterministic Markdown summary report to this path.
+        #[arg(long)]
+        out_md: Option<PathBuf>,
+        /// Write deterministic JSON summary report to this path.
+        #[arg(long)]
+        out_json: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum EvalStageArg {
+    Null,
+    Oracle,
+    FilenameProbe,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum EvalSplitArg {
+    Dev,
+    Test,
+    All,
 }
 
 fn main() -> Result<()> {
@@ -138,6 +183,26 @@ async fn async_main(command: Commands, paths: RuntimePaths) -> Result<()> {
         Commands::SandboxSelftest {
             expect_network_blocked,
         } => run_sandbox_selftest(&paths, expect_network_blocked).await,
+        Commands::Eval {
+            queries,
+            corpus,
+            stage,
+            split,
+            unlock_frozen_test_split,
+            dataset_name,
+            out_md,
+            out_json,
+        } => run_eval_cmd(
+            &paths,
+            &queries,
+            &corpus,
+            stage,
+            split,
+            unlock_frozen_test_split,
+            dataset_name,
+            out_md,
+            out_json,
+        ),
     }
 }
 
@@ -515,5 +580,70 @@ async fn run_sandbox_selftest(paths: &RuntimePaths, expect_network_blocked: bool
     }
 
     println!("==> SANDBOX SELFTEST PASSED.");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_eval_cmd(
+    paths: &RuntimePaths,
+    queries_path: &PathBuf,
+    corpus_dir: &PathBuf,
+    stage: EvalStageArg,
+    split: EvalSplitArg,
+    unlock_frozen_test_split: bool,
+    dataset_name_override: Option<String>,
+    out_md: Option<PathBuf>,
+    out_json: Option<PathBuf>,
+) -> Result<()> {
+    verify_offline_env()?;
+
+    let queries = load_queries_jsonl(queries_path)?;
+    let corpus = CorpusHashIndex::scan_root(corpus_dir)?;
+
+    let dataset_name = dataset_name_override.unwrap_or_else(|| {
+        if queries_path.to_string_lossy().contains("personal") {
+            "personal".to_string()
+        } else {
+            "public".to_string()
+        }
+    });
+
+    let split_sel = match split {
+        EvalSplitArg::Dev => SplitSelection::DevOnly,
+        EvalSplitArg::Test => SplitSelection::TestOnly,
+        EvalSplitArg::All => SplitSelection::All,
+    };
+
+    let cfg = EvalRunConfig {
+        dataset_name,
+        split: split_sel,
+        unlock_frozen_test_split,
+        audit_log_path: Some(paths.index_dir.join("test_split_audit.log")),
+        top_k: 20,
+    };
+
+    let system_box: Box<dyn SearchSystem + '_> = match stage {
+        EvalStageArg::Null => Box::new(NullSearchSystem),
+        EvalStageArg::Oracle => Box::new(OracleSearchSystem { corpus: &corpus }),
+        EvalStageArg::FilenameProbe => Box::new(FilenameProbeSystem { corpus: &corpus }),
+    };
+
+    let report = run_evaluation(system_box.as_ref(), &queries, &corpus, &cfg)?;
+    let md = render_markdown_report(&report);
+    print!("{md}");
+
+    if let Some(md_path) = out_md {
+        if let Some(p) = md_path.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        std::fs::write(&md_path, &md)?;
+    }
+    if let Some(json_path) = out_json {
+        if let Some(p) = json_path.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        std::fs::write(&json_path, serde_json::to_string_pretty(&report)?)?;
+    }
+
     Ok(())
 }

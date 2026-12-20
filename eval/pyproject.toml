@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Synthetic public benchmark generator, leak-free evaluation harness helpers, score calibration, and Pareto plots for indexer-pur."
 requires-python = ">=3.12"
 dependencies = [
+    "blake3>=1.0",
     "numpy>=2.0",
     "pillow>=11.0",
 ]

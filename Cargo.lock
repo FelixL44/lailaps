@@ -726,6 +726,7 @@ dependencies = [
  "futures-util",
  "hex",
  "indexer-core",
+ "indexer-eval",
  "indexer-ipc",
  "indexer-os",
  "reqwest",
@@ -757,6 +758,21 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "zeroize",
+]
+
+[[package]]
+name = "indexer-eval"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "indexer-core",
+ "indexer-os",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
