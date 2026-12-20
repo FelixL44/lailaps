@@ -13,8 +13,9 @@ use indexer_core::{
     RuntimePaths, PINNED_ARTIFACTS,
 };
 use indexer_eval::{
-    load_queries_jsonl, render_markdown_report, run_evaluation, CorpusHashIndex, EvalRunConfig,
-    FilenameProbeSystem, NullSearchSystem, OracleSearchSystem, SearchSystem, SplitSelection,
+    load_queries_jsonl, render_markdown_report, run_evaluation, CorpusHashIndex, EvalQuery,
+    EvalRunConfig, FilenameProbeSystem, NullSearchSystem, OracleSearchSystem, RankedFileHit,
+    SearchSystem, SplitSelection, SystemCostSummary,
 };
 use indexer_ipc::{send_request, serve_local_ipc, DaemonStatus, IpcRequest, IpcResponse};
 use indexer_os::{
@@ -22,6 +23,7 @@ use indexer_os::{
     default_provenance_reader, enter_background_indexing_mode, InMemoryKeystore, Keystore,
     DEFAULT_KEYSTORE_ACCOUNT, DEFAULT_KEYSTORE_SERVICE,
 };
+use indexer_search::{B2MetadataIndex, OsSearchBaseline, OsSearchMode};
 use tokio::sync::watch;
 
 #[derive(Debug, Parser)]
@@ -91,8 +93,8 @@ enum Commands {
         /// Root directory of the evaluated file/photo corpus.
         #[arg(long)]
         corpus: PathBuf,
-        /// Retrieval stage to evaluate (`oracle`, `null`, `filename-probe`; `B0`–`S7` added in FEL-197+).
-        #[arg(long, value_enum, default_value_t = EvalStageArg::Oracle)]
+        /// Retrieval stage to evaluate (`b0`, `b1`, `b2`, `oracle`, `null`, `filename-probe`).
+        #[arg(long, value_enum, default_value_t = EvalStageArg::B2)]
         stage: EvalStageArg,
         /// Dataset split to evaluate (`dev` by default; `test` is frozen per AGENTS.md Rule 4).
         #[arg(long, value_enum, default_value_t = EvalSplitArg::Dev)]
@@ -117,6 +119,9 @@ enum EvalStageArg {
     Null,
     Oracle,
     FilenameProbe,
+    B0,
+    B1,
+    B2,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -143,8 +148,11 @@ fn main() -> Result<()> {
 
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new(
+                    "warn,indexer_cli=info,indexer_core=info,indexer_search=info",
+                )
+            }),
         )
         .with_target(false)
         .init();
@@ -626,6 +634,18 @@ fn run_eval_cmd(
         EvalStageArg::Null => Box::new(NullSearchSystem),
         EvalStageArg::Oracle => Box::new(OracleSearchSystem { corpus: &corpus }),
         EvalStageArg::FilenameProbe => Box::new(FilenameProbeSystem { corpus: &corpus }),
+        EvalStageArg::B0 => Box::new(OsBaselineAdapter(OsSearchBaseline::new(
+            corpus_dir,
+            OsSearchMode::Raw,
+        )?)),
+        EvalStageArg::B1 => Box::new(OsBaselineAdapter(OsSearchBaseline::new(
+            corpus_dir,
+            OsSearchMode::Fair,
+        )?)),
+        EvalStageArg::B2 => Box::new(B2BaselineAdapter(B2MetadataIndex::build_for_corpus(
+            corpus_dir,
+            None,
+        )?)),
     };
 
     let report = run_evaluation(system_box.as_ref(), &queries, &corpus, &cfg)?;
@@ -646,4 +666,46 @@ fn run_eval_cmd(
     }
 
     Ok(())
+}
+
+struct OsBaselineAdapter(OsSearchBaseline);
+
+impl SearchSystem for OsBaselineAdapter {
+    fn stage_id(&self) -> &str {
+        self.0.stage_id()
+    }
+
+    fn search(&self, query: &EvalQuery, top_k: usize) -> Result<Vec<RankedFileHit>> {
+        let paths = self.0.search(&query.query, top_k)?;
+        Ok(paths.into_iter().map(RankedFileHit::FilePath).collect())
+    }
+}
+
+struct B2BaselineAdapter(B2MetadataIndex);
+
+impl SearchSystem for B2BaselineAdapter {
+    fn stage_id(&self) -> &str {
+        "B2-metadata-bm25"
+    }
+
+    fn search(&self, query: &EvalQuery, top_k: usize) -> Result<Vec<RankedFileHit>> {
+        let hits = self.0.search(&query.query, top_k)?;
+        Ok(hits
+            .into_iter()
+            .map(|h| RankedFileHit::ContentBlake3(h.content_blake3))
+            .collect())
+    }
+
+    fn system_cost_override(&self) -> Option<SystemCostSummary> {
+        let m = self.0.build_metrics();
+        Some(SystemCostSummary {
+            phys_footprint_mib: None,
+            peak_index_ram_mib: m.peak_ram_mib,
+            index_disk_mib: Some(m.index_disk_bytes as f64 / (1024.0 * 1024.0)),
+            kb_per_file: Some(m.kb_per_file),
+            corpus_files: m.indexed_files,
+            docs_per_min: Some(m.docs_per_min),
+            photos_per_min: m.photos_per_min,
+        })
+    }
 }

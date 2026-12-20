@@ -2,7 +2,7 @@
   "stage_id": "oracle-ceiling",
   "dataset_name": "public",
   "split_evaluated": "dev",
-  "timestamp_unix": 1797760498,
+  "timestamp_unix": 1797776706,
   "overall": {
     "query_count": 30,
     "recall_at_1": 1.0,
@@ -139,14 +139,14 @@
   },
   "latency": {
     "query_count": 30,
-    "cold_wake_ms": 0.001458,
-    "warm_p50_ms": 0.000167,
-    "warm_p95_ms": 0.0007080000000000001,
-    "warm_p99_ms": 0.003792,
-    "warm_mean_ms": 0.00035924137931034485
+    "cold_wake_ms": 0.001542,
+    "warm_p50_ms": 0.000125,
+    "warm_p95_ms": 0.000375,
+    "warm_p99_ms": 0.000541,
+    "warm_mean_ms": 0.0001954137931034483
   },
   "system_cost": {
-    "phys_footprint_mib": 6.375389099121094,
+    "phys_footprint_mib": 6.8129119873046875,
     "peak_index_ram_mib": null,
     "index_disk_mib": null,
     "kb_per_file": null,

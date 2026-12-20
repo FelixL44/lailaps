@@ -1,8 +1,8 @@
 {
-  "stage_id": "filename-probe",
+  "stage_id": "B2-metadata-bm25",
   "dataset_name": "public",
   "split_evaluated": "dev",
-  "timestamp_unix": 1797760499,
+  "timestamp_unix": 1797776737,
   "overall": {
     "query_count": 30,
     "recall_at_1": 0.13333333333333333,
@@ -139,19 +139,19 @@
   },
   "latency": {
     "query_count": 30,
-    "cold_wake_ms": 0.608375,
-    "warm_p50_ms": 0.619209,
-    "warm_p95_ms": 1.0274159999999999,
-    "warm_p99_ms": 1.149916,
-    "warm_mean_ms": 0.6329870689655173
+    "cold_wake_ms": 0.371459,
+    "warm_p50_ms": 0.158709,
+    "warm_p95_ms": 0.24895899999999999,
+    "warm_p99_ms": 0.294083,
+    "warm_mean_ms": 0.15389803448275857
   },
   "system_cost": {
-    "phys_footprint_mib": 6.578514099121094,
-    "peak_index_ram_mib": null,
-    "index_disk_mib": null,
-    "kb_per_file": null,
+    "phys_footprint_mib": 28.40673065185547,
+    "peak_index_ram_mib": 27.891082763671875,
+    "index_disk_mib": 0.6401567459106445,
+    "kb_per_file": 0.2185068359375,
     "corpus_files": 3000,
-    "docs_per_min": null,
-    "photos_per_min": null
+    "docs_per_min": 839020.6777251984,
+    "photos_per_min": 238002.19891471462
   }
 }

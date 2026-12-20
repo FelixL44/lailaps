@@ -33,8 +33,31 @@ eval-public: build
 	./target/release/indexer-pur eval \
 		--queries eval/public/queries.jsonl \
 		--corpus eval/public/corpus \
-		--stage filename-probe \
+		--stage b0 \
 		--split dev \
-		--out-md eval/public/reports/dev_filename_probe.md \
-		--out-json eval/public/reports/dev_filename_probe.json
+		--out-md eval/public/reports/dev_b0.md \
+		--out-json eval/public/reports/dev_b0.json
+	./target/release/indexer-pur eval \
+		--queries eval/public/queries.jsonl \
+		--corpus eval/public/corpus \
+		--stage b1 \
+		--split dev \
+		--out-md eval/public/reports/dev_b1.md \
+		--out-json eval/public/reports/dev_b1.json
+	./target/release/indexer-pur eval \
+		--queries eval/public/queries.jsonl \
+		--corpus eval/public/corpus \
+		--stage b2 \
+		--split dev \
+		--out-md eval/public/reports/dev_b2.md \
+		--out-json eval/public/reports/dev_b2.json
+	uv run --project eval --python 3.12 python eval/compare_reports.py \
+		eval/public/reports/dev_b0.json \
+		eval/public/reports/dev_b1.json \
+		eval/public/reports/dev_b2.json \
+		eval/public/reports/dev_oracle.json \
+		--out-md eval/public/reports/dev_baselines_table.md
+	uv run --project eval --python 3.12 python eval/make_spotcheck_sheet.py \
+		--queries eval/public/queries.jsonl \
+		--out-md eval/public/reports/spotlight_spotcheck_dev.md
 

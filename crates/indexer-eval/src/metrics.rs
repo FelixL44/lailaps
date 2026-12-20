@@ -212,7 +212,8 @@ fn compute_ndcg(actual_grades: &[u8], ideal_grades_desc: &[u8], k: usize) -> f64
     if idcg <= 0.0 {
         return 0.0;
     }
-    (compute_dcg(actual_grades, k) / idcg).clamp(0.0, 1.0)
+    let val = (compute_dcg(actual_grades, k) / idcg).clamp(0.0, 1.0);
+    if val == 0.0 { 0.0 } else { val }
 }
 
 #[cfg(test)]

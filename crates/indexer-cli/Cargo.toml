@@ -17,6 +17,7 @@ indexer-core = { path = "../indexer-core" }
 indexer-eval = { path = "../indexer-eval" }
 indexer-ipc = { path = "../indexer-ipc" }
 indexer-os = { path = "../indexer-os" }
+indexer-search = { path = "../indexer-search" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

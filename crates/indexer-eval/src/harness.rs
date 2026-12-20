@@ -27,6 +27,11 @@ pub trait SearchSystem {
     fn stage_id(&self) -> &str;
 
     fn search(&self, query: &EvalQuery, top_k: usize) -> Result<Vec<RankedFileHit>>;
+
+    /// Optional build/index cost telemetry reported into [`SystemCostSummary`].
+    fn system_cost_override(&self) -> Option<SystemCostSummary> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +161,9 @@ pub fn run_evaluation(
 
     let phys_footprint_mib =
         current_memory_footprint_bytes().map(|b| b as f64 / (1024.0 * 1024.0));
+    let mut system_cost = system.system_cost_override().unwrap_or_default();
+    system_cost.phys_footprint_mib = phys_footprint_mib;
+    system_cost.corpus_files = corpus.len();
 
     Ok(EvalRunReport {
         stage_id: system.stage_id().to_string(),
@@ -166,15 +174,7 @@ pub fn run_evaluation(
         by_primary_slice,
         by_multi_slice,
         latency: LatencySummary::from_durations_ms(&latencies_ms),
-        system_cost: SystemCostSummary {
-            phys_footprint_mib,
-            peak_index_ram_mib: None,
-            index_disk_mib: None,
-            kb_per_file: None,
-            corpus_files: corpus.len(),
-            docs_per_min: None,
-            photos_per_min: None,
-        },
+        system_cost,
     })
 }
 

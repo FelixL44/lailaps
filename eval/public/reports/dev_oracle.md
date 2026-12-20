@@ -20,5 +20,5 @@
 | Warm `p95` latency | 0.00 ms | `< 120.00 ms` |
 | Warm `p99` latency | 0.00 ms | — |
 | Cold-Wake latency (1st query) | 0.00 ms | — |
-| `phys_footprint` / Working Set RAM | 6.38 MiB | `<= 1331.20 MiB` (1.3 GB) |
+| `phys_footprint` / Working Set RAM | 6.81 MiB | `<= 1331.20 MiB` (1.3 GB) |
 | Corpus files | 3000 | — |

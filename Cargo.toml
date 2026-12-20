@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/indexer-os",
     "crates/indexer-core",
+    "crates/indexer-search",
     "crates/indexer-eval",
     "crates/indexer-ipc",
     "crates/indexer-cli",

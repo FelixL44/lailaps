@@ -94,6 +94,15 @@ pub fn render_markdown_report(report: &EvalRunReport) -> String {
     if let Some(kb) = report.system_cost.kb_per_file {
         out.push_str(&format!("| Index cost per file | {:.2} KiB/file | — |\n", kb));
     }
+    if let Some(peak) = report.system_cost.peak_index_ram_mib {
+        out.push_str(&format!("| Peak indexing RAM | {:.2} MiB | — |\n", peak));
+    }
+    if let Some(dpm) = report.system_cost.docs_per_min {
+        out.push_str(&format!("| Indexing throughput (all files) | {:.0} files/min | — |\n", dpm));
+    }
+    if let Some(ppm) = report.system_cost.photos_per_min {
+        out.push_str(&format!("| Photo EXIF throughput | {:.0} photos/min | — |\n", ppm));
+    }
 
     out
 }
