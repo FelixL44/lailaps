@@ -1,0 +1,37 @@
+# Private evaluation data (NEVER commit real filenames, paths, or personal queries)
+eval/personal/
+*.personal.json
+*.personal.jsonl
+diary.jsonl
+
+# Local indexes, caches, and model weights
+.indexer/
+data/
+models/
+*.gguf
+*.onnx
+*.onnx.data
+*.safetensors
+*.db
+*.db-shm
+*.db-wal
+*.lance/
+*.usearch
+
+# Python / Rust / Node / Tauri build artifacts
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+target/
+node_modules/
+dist/
+
+# Secrets & OS metadata
+.env
+.env.*
+.DS_Store
+Thumbs.db
