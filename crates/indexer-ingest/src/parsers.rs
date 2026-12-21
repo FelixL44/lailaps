@@ -20,6 +20,8 @@ use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
 
 const MAX_TEXT_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Notebooks embed base64 outputs, so they are larger than their source; parse up to 64 MiB.
+const MAX_NOTEBOOK_BYTES: u64 = 64 * 1024 * 1024;
 const OCR_MIN_ALPHANUM_CHARS_PER_PAGE: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,7 +83,7 @@ pub fn classify_modality(path: &Path) -> FileModality {
         }
         "txt" | "md" | "markdown" | "rst" | "org" | "tex" | "csv" | "tsv" | "json" | "jsonl"
         | "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "xml" | "html" | "htm" | "xhtml"
-        | "docx" | "pptx" | "xlsx" | "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "mjs"
+        | "docx" | "pptx" | "xlsx" | "ipynb" | "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "mjs"
         | "cjs" | "go" | "c" | "h" | "cpp" | "hpp" | "cc" | "java" | "kt" | "swift" | "cs"
         | "rb" | "php" | "sh" | "zsh" | "bash" | "sql" | "css" | "scss" | "vue" | "svelte" => {
             FileModality::FastPathDocument
@@ -118,6 +120,7 @@ pub fn parse_fast_path_document(path: &Path) -> Result<FastParseOutput> {
             vec![single_text_page(parse_xlsx_sheets(path)?)],
             None,
         ),
+        "ipynb" => ("application/x-ipynb+json", vec![single_text_page(parse_ipynb(path)?)], None),
         "html" | "htm" | "xhtml" => {
             let raw = read_bounded_text(path)?;
             ("text/html", vec![single_text_page(strip_html_fast(&raw))], None)
@@ -156,6 +159,26 @@ pub fn parse_fast_path_document(path: &Path) -> Result<FastParseOutput> {
         chunks,
         needs_ocr_escalation,
     })
+}
+
+/// Jupyter: markdown + code cell sources only; outputs (base64 plots, data dumps) are skipped.
+fn parse_ipynb(path: &Path) -> Result<String> {
+    let len = std::fs::metadata(path)?.len();
+    anyhow::ensure!(len <= MAX_NOTEBOOK_BYTES, "notebook too large ({len} bytes)");
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)
+        .with_context(|| format!("Invalid notebook JSON {}", path.display()))?;
+    let mut out = String::new();
+    for cell in v["cells"].as_array().into_iter().flatten() {
+        match &cell["source"] {
+            serde_json::Value::String(s) => out.push_str(s),
+            serde_json::Value::Array(lines) => {
+                lines.iter().filter_map(serde_json::Value::as_str).for_each(|l| out.push_str(l));
+            }
+            _ => {}
+        }
+        out.push_str("\n\n");
+    }
+    Ok(out)
 }
 
 fn single_text_page(text: String) -> ParsedPage {

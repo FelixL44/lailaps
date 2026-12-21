@@ -13,7 +13,7 @@
 //! - `S5-priors`      `S4-calibrated` + time prior on content/EXIF date + offline-geo prior
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -95,6 +95,23 @@ pub struct Calibration {
     pub samples: HashMap<Channel, (usize, usize)>,
 }
 
+impl Calibration {
+    /// Platt parameters fitted on the public `dev` split (`dev_s4-calibrated.calibration.json`).
+    /// shortcut: BM25 scores scale with corpus size, so these drift on large personal corpora;
+    /// refit on `eval/personal` dev once it exists (FEL-224).
+    pub fn public_default() -> Self {
+        Self {
+            params: HashMap::from([
+                (Channel::Bm25, (6.66996, -27.129738)),
+                (Channel::Dense, (33.883144, -19.633085)),
+                (Channel::Photo, (54.319798, -9.494287)),
+            ]),
+            fitted_on_queries: 30,
+            samples: HashMap::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HybridBuildMetrics {
     pub indexed_files: usize,
@@ -108,6 +125,7 @@ pub struct HybridBuildMetrics {
     pub elapsed_secs: f64,
 }
 
+#[derive(Serialize, Deserialize)]
 struct DocMeta {
     abs_path: String,
     filename: String,
@@ -133,10 +151,27 @@ pub struct HybridIndex {
 
 impl HybridIndex {
     pub fn build_for_corpus(corpus_root: &Path, workspace_root: &Path, mode: HybridMode) -> Result<Self> {
+        Self::build_for_roots(&[corpus_root.to_path_buf()], workspace_root, mode, None)
+    }
+
+    /// Builds over several roots. With `persist_dir`, every component is written there so
+    /// [`HybridIndex::open`] can serve searches without re-indexing.
+    pub fn build_for_roots(
+        roots: &[PathBuf],
+        workspace_root: &Path,
+        mode: HybridMode,
+        persist_dir: Option<&Path>,
+    ) -> Result<Self> {
         let t0 = Instant::now();
-        let canonical_root = std::fs::canonicalize(corpus_root)
-            .with_context(|| format!("Failed to canonicalize {}", corpus_root.display()))?;
-        let (outcomes, blocked) = extract_corpus_docs(&canonical_root, workspace_root)?;
+        let mut outcomes = Vec::new();
+        let mut blocked = 0;
+        for root in roots {
+            let canonical_root = std::fs::canonicalize(root)
+                .with_context(|| format!("Failed to canonicalize {}", root.display()))?;
+            let (o, b) = extract_corpus_docs(&canonical_root, workspace_root)?;
+            outcomes.extend(o);
+            blocked += b;
+        }
 
         let mut meta = HashMap::new();
         let mut photo_paths: Vec<(String, String)> = Vec::new();
@@ -163,7 +198,8 @@ impl HybridIndex {
         let dense_cfg = DenseStageConfig::S3_SPLIT_CONTEXT;
         let embedder = TextEmbedder::load(workspace_root, dense_cfg.model, dense_cfg.dims)?;
         let dense = DenseTextIndex::build_from_outcomes(&outcomes, embedder, dense_cfg, Instant::now())?;
-        let b3 = B3FulltextIndex::build_from_outcomes(outcomes, blocked, None, Instant::now())?;
+        let b3_dir = persist_dir.map(|d| d.join("b3"));
+        let b3 = B3FulltextIndex::build_from_outcomes(outcomes, blocked, b3_dir.as_deref(), Instant::now())?;
 
         let mut siglip = SiglipEncoder::load(workspace_root, true)?;
         let photo_index = Index::new(&IndexOptions {
@@ -176,7 +212,11 @@ impl HybridIndex {
         let tp = Instant::now();
         let mut seen = HashSet::new();
         let mut photo_keys = Vec::new();
-        for (b3hash, path) in photo_paths {
+        let n_photos = photo_paths.len();
+        for (i, (b3hash, path)) in photo_paths.into_iter().enumerate() {
+            if i % 250 == 0 {
+                tracing::info!("photo embeddings: {i}/{n_photos}");
+            }
             if !seen.insert(b3hash.clone()) {
                 continue;
             }
@@ -208,12 +248,12 @@ impl HybridIndex {
         };
         tracing::info!(?metrics, stage = mode.stage_id(), "hybrid index built");
 
-        let now = indexer_search::priors::unix_secs_to_ymd(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs() as i64),
-        );
-        let today = (now[0..4].parse().unwrap_or(2026), now[5..7].parse().unwrap_or(1));
+        if let Some(dir) = persist_dir {
+            dense.save(dir)?;
+            photo_index.save(&dir.join("photos.usearch").to_string_lossy())?;
+            let state = (mode, &photo_keys, &meta, &metrics);
+            std::fs::write(dir.join("hybrid.json"), serde_json::to_vec(&state)?)?;
+        }
 
         Ok(Self {
             mode,
@@ -224,7 +264,40 @@ impl HybridIndex {
             photo_keys,
             meta,
             calibration: None,
-            today,
+            today: today_ym(),
+            metrics,
+        })
+    }
+
+    /// Opens an index written by `build_for_roots(.., Some(dir))` with the public-dev calibration.
+    pub fn open(dir: &Path, workspace_root: &Path) -> Result<Self> {
+        let (mode, photo_keys, meta, metrics): (HybridMode, Vec<String>, HashMap<String, DocMeta>, HybridBuildMetrics) =
+            serde_json::from_slice(
+                &std::fs::read(dir.join("hybrid.json"))
+                    .with_context(|| format!("No search index in {} – run `indexer-pur build` first", dir.display()))?,
+            )?;
+        let b3 = B3FulltextIndex::open(&dir.join("b3"))?;
+        let dense = DenseTextIndex::open(dir, workspace_root, DenseStageConfig::S3_SPLIT_CONTEXT)?;
+        let siglip = SiglipEncoder::load(workspace_root, false)?;
+        let photo_index = Index::new(&IndexOptions {
+            dimensions: indexer_search::SIGLIP_DIMS,
+            metric: MetricKind::Cos,
+            quantization: ScalarKind::F16,
+            ..Default::default()
+        })?;
+        if !photo_keys.is_empty() {
+            photo_index.view(&dir.join("photos.usearch").to_string_lossy())?;
+        }
+        Ok(Self {
+            mode,
+            b3,
+            dense,
+            siglip,
+            photo_index,
+            photo_keys,
+            meta,
+            calibration: mode.needs_calibration().then(Calibration::public_default),
+            today: today_ym(),
             metrics,
         })
     }
@@ -350,6 +423,15 @@ impl HybridIndex {
     }
 }
 
+fn today_ym() -> (i32, u32) {
+    let now = indexer_search::priors::unix_secs_to_ymd(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64),
+    );
+    (now[0..4].parse().unwrap_or(2026), now[5..7].parse().unwrap_or(1))
+}
+
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
@@ -405,6 +487,37 @@ mod tests {
         assert!(a > 0.0);
         assert!(sigmoid(a * 0.95 + b) > 0.5 && sigmoid(a * 0.2 + b) < 0.05);
         assert_eq!(fit_platt(&[(0.3, 0.0)]), (1.0, -4.0));
+    }
+
+    /// Persist → reopen must give identical rankings (skipped if `setup` has not run).
+    #[test]
+    fn persisted_index_reopens_with_identical_ranking() {
+        let ws = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if !ws.join("models/qwen3-embedding/Qwen3-Embedding-0.6B-Q8_0.gguf").is_file() {
+            eprintln!("skipping: models not downloaded");
+            return;
+        }
+        let corpus = tempfile::tempdir().unwrap();
+        std::fs::write(corpus.path().join("miete.txt"), "Mietvertrag Wohnung Lissabon, Kaution 1200 Euro").unwrap();
+        std::fs::write(corpus.path().join("rezept.txt"), "Apfelkuchen mit Zimt und Streuseln backen").unwrap();
+        let store = tempfile::tempdir().unwrap();
+
+        let built = HybridIndex::build_for_roots(
+            &[corpus.path().to_path_buf()],
+            &ws,
+            HybridMode::PriorsEvent,
+            Some(store.path()),
+        )
+        .unwrap();
+        let mut built = built;
+        built.calibration = Some(Calibration::public_default());
+        let reopened = HybridIndex::open(store.path(), &ws).unwrap();
+
+        let names = |idx: &HybridIndex| -> Vec<String> {
+            idx.search("lease contract Lisbon flat", 2).unwrap().into_iter().map(|h| h.filename).collect()
+        };
+        assert_eq!(names(&built), names(&reopened));
+        assert_eq!(names(&reopened)[0], "miete.txt");
     }
 
     #[test]

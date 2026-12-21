@@ -27,6 +27,9 @@ const WINDOW_WORDS: usize = 385;
 const SPLIT_STEP_WORDS: usize = 345;
 const SHORT_DOC_MAX_TOKENS: usize = 800;
 const TOP2_WEIGHT: f32 = 0.15;
+/// ~6k words: enough for known-item identity, keeps mbox/CSV/textbook dumps from dominating build time.
+const MAX_DENSE_CHUNKS_PER_DOC: usize = 16;
+const MAX_WORD_CHARS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DenseRepresentation {
@@ -101,6 +104,7 @@ pub struct DenseBuildMetrics {
     pub peak_ram_mib: Option<f64>,
 }
 
+#[derive(Serialize, Deserialize)]
 struct DenseDoc {
     abs_path: String,
     content_blake3: String,
@@ -177,6 +181,9 @@ impl DenseTextIndex {
         let te = Instant::now();
         let mut chunk_doc = Vec::with_capacity(units.len());
         for (key, (doc_idx, text)) in units.iter().enumerate() {
+            if key % 250 == 0 {
+                tracing::info!("text embeddings: {key}/{} chunks ({} docs)", units.len(), docs.len());
+            }
             let v = embedder.embed_document(text)?;
             index.add(key as u64, &v)?;
             chunk_doc.push(*doc_idx);
@@ -206,6 +213,37 @@ impl DenseTextIndex {
         };
         tracing::info!(?metrics, stage = cfg.stage_id, "dense index built");
 
+        Ok(Self {
+            cfg,
+            embedder,
+            index,
+            chunk_doc,
+            docs,
+            metrics,
+        })
+    }
+
+    /// Writes vectors (`dense.usearch`) + chunk→doc map and doc metadata (`dense.json`) into `dir`.
+    pub(crate) fn save(&self, dir: &Path) -> Result<()> {
+        self.index.save(&dir.join("dense.usearch").to_string_lossy())?;
+        let state = (&self.chunk_doc, &self.docs, &self.metrics);
+        std::fs::write(dir.join("dense.json"), serde_json::to_vec(&state)?)?;
+        Ok(())
+    }
+
+    /// Re-opens a saved index; vectors are memory-mapped (`view`) to keep the warm RAM low.
+    pub(crate) fn open(dir: &Path, workspace_root: &Path, cfg: DenseStageConfig) -> Result<Self> {
+        let (chunk_doc, docs, metrics): (Vec<u32>, Vec<DenseDoc>, DenseBuildMetrics) =
+            serde_json::from_slice(&std::fs::read(dir.join("dense.json"))?)?;
+        let embedder = TextEmbedder::load(workspace_root, cfg.model, cfg.dims)?;
+        anyhow::ensure!(embedder.dims() == metrics.dims, "dense index dims mismatch");
+        let index = Index::new(&IndexOptions {
+            dimensions: metrics.dims,
+            metric: MetricKind::Cos,
+            quantization: ScalarKind::F16,
+            ..Default::default()
+        })?;
+        index.view(&dir.join("dense.usearch").to_string_lossy())?;
         Ok(Self {
             cfg,
             embedder,
@@ -263,13 +301,20 @@ impl DenseTextIndex {
 
 /// Texts to embed for one document under the given representation.
 fn representation_units(repr: DenseRepresentation, header: &str, body: &str) -> Vec<String> {
-    let words: Vec<&str> = body.split_whitespace().collect();
-    match repr {
+    // base64 blobs / hashes (e.g. notebook image outputs) are pure noise for the embedder.
+    let words: Vec<&str> = body.split_whitespace().filter(|w| w.len() <= MAX_WORD_CHARS).collect();
+    // Keep the original layout (newlines) unless something was actually filtered out.
+    let clean: std::borrow::Cow<str> = if body.split_whitespace().count() == words.len() {
+        body.into()
+    } else {
+        words.join(" ").into()
+    };
+    let mut units = match repr {
         DenseRepresentation::NaiveChunks => windows(&words, WINDOW_WORDS, WINDOW_WORDS),
-        DenseRepresentation::DocVector => vec![format!("{header}\n{body}")],
+        DenseRepresentation::DocVector => vec![format!("{header}\n{clean}")],
         DenseRepresentation::SplitContext => {
             if words.len() * 13 / 10 <= SHORT_DOC_MAX_TOKENS {
-                vec![format!("{header}\n{body}")]
+                vec![format!("{header}\n{clean}")]
             } else {
                 windows(&words, WINDOW_WORDS, SPLIT_STEP_WORDS)
                     .into_iter()
@@ -277,7 +322,11 @@ fn representation_units(repr: DenseRepresentation, header: &str, body: &str) -> 
                     .collect()
             }
         }
-    }
+    };
+    // shortcut: only the first MAX_DENSE_CHUNKS_PER_DOC chunks are embedded (BM25 keeps the full
+    // text); revisit if long-document recall on eval/personal suffers.
+    units.truncate(MAX_DENSE_CHUNKS_PER_DOC);
+    units
 }
 
 fn windows(words: &[&str], window: usize, step: usize) -> Vec<String> {
@@ -324,6 +373,12 @@ mod tests {
         let naive = representation_units(DenseRepresentation::NaiveChunks, "[H]", &long_body);
         assert_eq!(naive.len(), 3); // 385 + 385 + 230, no header
         assert!(naive.iter().all(|c| !c.contains("[H]")));
+
+        // Huge docs are capped; base64-like tokens never reach the embedder.
+        let huge = vec!["w"; 100_000].join(" ");
+        assert_eq!(representation_units(DenseRepresentation::SplitContext, "[H]", &huge).len(), MAX_DENSE_CHUNKS_PER_DOC);
+        let blob = format!("Rechnung {} Betrag", "A".repeat(5000));
+        assert_eq!(representation_units(DenseRepresentation::SplitContext, "[H]", &blob), vec!["[H]\nRechnung Betrag".to_string()]);
     }
 
     #[test]

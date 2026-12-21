@@ -27,7 +27,7 @@ use indexer_os::{
     default_provenance_reader, enter_background_indexing_mode, InMemoryKeystore, Keystore,
     DEFAULT_KEYSTORE_ACCOUNT, DEFAULT_KEYSTORE_SERVICE,
 };
-use indexer_search::{B2MetadataIndex, OsSearchBaseline, OsSearchMode};
+use indexer_search::{B2MetadataIndex, OsSearchBaseline, OsSearchMode, SearchResultHit};
 use tokio::sync::watch;
 
 #[derive(Debug, Parser)]
@@ -47,6 +47,22 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Build the persistent local search index over your folders (re-run to refresh).
+    Build {
+        /// One or more folders to index (e.g. `~/Documents ~/Pictures`).
+        #[arg(long, num_args = 1.., required = true)]
+        roots: Vec<PathBuf>,
+    },
+    /// Search the local index. Without QUERY: interactive mode (type a hit number to open it).
+    Search {
+        query: Option<String>,
+        /// Number of hits to show.
+        #[arg(long, default_value_t = 10)]
+        top: usize,
+        /// Open hit N (1-based) of QUERY with the default app.
+        #[arg(long)]
+        open: Option<usize>,
+    },
     /// Download and SHA-256-verify pinned ONNX/GGUF models and offline GeoNames data.
     Setup {
         /// Run strictly offline and verify already-downloaded artifacts against SHA-256 pins.
@@ -181,7 +197,9 @@ fn main() -> Result<()> {
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
                 tracing_subscriber::EnvFilter::new(
-                    "warn,indexer_cli=info,indexer_core=info,indexer_search=info",
+                    // ONNX Runtime load chatter and lopdf font-encoding fallbacks (it recovers via
+                    // ToUnicode; OCR covers the rest) are harmless; keep the CLI output readable.
+                    "warn,ort=error,lopdf=error,indexer_ingest=info,indexer_cli=info,indexer_core=info,indexer_search=info",
                 )
             }),
         )
@@ -203,6 +221,8 @@ fn main() -> Result<()> {
 
 async fn async_main(command: Commands, paths: RuntimePaths) -> Result<()> {
     match command {
+        Commands::Build { roots } => run_build_cmd(&paths, &roots),
+        Commands::Search { query, top, open } => run_search_cmd(&paths, query, top, open),
         Commands::Setup { verify_only } => {
             if verify_only {
                 verify_offline_env()?;
@@ -898,6 +918,119 @@ impl SearchSystem for DenseAdapter {
             photos_per_min: None,
         })
     }
+}
+
+const SEARCH_INDEX_DIR: &str = "search-v0";
+
+fn run_build_cmd(paths: &RuntimePaths, roots: &[PathBuf]) -> Result<()> {
+    verify_offline_env()?;
+    paths.ensure_private_index_dir()?;
+    for r in roots {
+        anyhow::ensure!(r.is_dir(), "Not a folder: {}", r.display());
+    }
+    // Build into a sibling dir and swap at the end, so an aborted build never leaves a half index.
+    let final_dir = paths.index_dir.join(SEARCH_INDEX_DIR);
+    let tmp_dir = paths.index_dir.join(format!("{SEARCH_INDEX_DIR}.building"));
+    let old_dir = paths.index_dir.join(format!("{SEARCH_INDEX_DIR}.old"));
+    for d in [&tmp_dir, &old_dir] {
+        if d.exists() {
+            std::fs::remove_dir_all(d)?;
+        }
+    }
+    std::fs::create_dir_all(&tmp_dir)?;
+    println!("Indexing {} folder(s) – 100 % local; this can take a while for large photo folders …", roots.len());
+    let idx = HybridIndex::build_for_roots(roots, &paths.root_dir, HybridMode::PriorsEvent, Some(&tmp_dir))?;
+    let m = idx.build_metrics().clone();
+    drop(idx);
+    if final_dir.exists() {
+        std::fs::rename(&final_dir, &old_dir)?;
+    }
+    std::fs::rename(&tmp_dir, &final_dir)?;
+    if old_dir.exists() {
+        std::fs::remove_dir_all(&old_dir)?;
+    }
+    println!(
+        "Done in {:.0} s: {} files ({} photos with visual vectors), index {:.1} MiB in {}",
+        m.elapsed_secs,
+        m.indexed_files,
+        m.photos_embedded,
+        m.index_disk_bytes as f64 / 1048576.0,
+        final_dir.display()
+    );
+    Ok(())
+}
+
+fn run_search_cmd(paths: &RuntimePaths, query: Option<String>, top: usize, open: Option<usize>) -> Result<()> {
+    verify_offline_env()?;
+    let t = std::time::Instant::now();
+    let idx = HybridIndex::open(&paths.index_dir.join(SEARCH_INDEX_DIR), &paths.root_dir)?;
+    let load_ms = t.elapsed().as_millis();
+
+    let run = |q: &str| -> Result<Vec<SearchResultHit>> {
+        let t = std::time::Instant::now();
+        let hits = idx.search(q, top)?;
+        for (i, h) in hits.iter().enumerate() {
+            let folder = h.abs_path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+            println!("{:>2}. {}  [{}]\n    {}", i + 1, h.filename, h.badge, folder);
+        }
+        if hits.is_empty() {
+            println!("(no hits)");
+        }
+        println!("    — {} ms", t.elapsed().as_millis());
+        Ok(hits)
+    };
+
+    if let Some(q) = query {
+        let hits = run(&q)?;
+        if let Some(n) = open {
+            let h = hits.get(n.wrapping_sub(1)).context("--open: no such hit")?;
+            open_with_default_app(&h.abs_path)?;
+        }
+        return Ok(());
+    }
+
+    println!("Index loaded in {load_ms} ms. Type a query, a hit number to open it, or `q` to quit.");
+    let mut last: Vec<SearchResultHit> = Vec::new();
+    let mut line = String::new();
+    loop {
+        print!("search> ");
+        std::io::Write::flush(&mut std::io::stdout())?;
+        line.clear();
+        if std::io::stdin().read_line(&mut line)? == 0 {
+            break;
+        }
+        let input = line.trim();
+        match input {
+            "" => continue,
+            "q" | "quit" | "exit" => break,
+            _ => {
+                if let Ok(n) = input.parse::<usize>() {
+                    match last.get(n.wrapping_sub(1)) {
+                        Some(h) => open_with_default_app(&h.abs_path)?,
+                        None => println!("no hit #{n}"),
+                    }
+                } else {
+                    last = run(input)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Opens a file with the OS default app (local process launch, no network).
+fn open_with_default_app(path: &std::path::Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let cmd = "open";
+    #[cfg(target_os = "windows")]
+    let cmd = "explorer";
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let cmd = "xdg-open";
+    std::process::Command::new(cmd)
+        .arg(path)
+        .spawn()
+        .with_context(|| format!("Failed to open {}", path.display()))?;
+    Ok(())
 }
 
 fn run_index_cmd(

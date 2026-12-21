@@ -47,6 +47,7 @@ use crate::secret_guard::{
 pub const DUAL_INDEX_MIN_OCR_WORDS: usize = 10;
 
 const TOK_EXACT_ID: &str = "b3_exact_id";
+const B3_METRICS_FILE: &str = "b3_metrics.json";
 const TOK_MULTILINGUAL_INDEX: &str = "b3_multilingual_index";
 const TOK_MULTILINGUAL_QUERY: &str = "b3_multilingual_query";
 
@@ -366,21 +367,7 @@ impl B3FulltextIndex {
 
         let schema = sb.build();
         let index = Index::create_in_dir(&index_dir, schema)?;
-        index
-            .tokenizers()
-            .register(TOK_EXACT_ID, ExactIdTokenizer);
-        index.tokenizers().register(
-            TOK_MULTILINGUAL_INDEX,
-            MultilingualFulltextTokenizer {
-                expand_german_digraphs: true,
-            },
-        );
-        index.tokenizers().register(
-            TOK_MULTILINGUAL_QUERY,
-            MultilingualFulltextTokenizer {
-                expand_german_digraphs: false,
-            },
-        );
+        register_tokenizers(&index);
 
         // 3. Commit non-secret documents to Tantivy
         let mut writer = index.writer(48 * 1024 * 1024)?;
@@ -468,6 +455,9 @@ impl B3FulltextIndex {
             },
             peak_ram_mib,
         };
+        if temp_guard.is_none() {
+            std::fs::write(index_dir.join(B3_METRICS_FILE), serde_json::to_vec(&metrics)?)?;
+        }
 
         Ok(Self {
             index,
@@ -484,6 +474,37 @@ impl B3FulltextIndex {
             f_body,
             metrics,
             _temp_dir: temp_guard,
+        })
+    }
+
+    /// Re-opens a B3 index persisted via `build_from_outcomes(.., Some(dir), ..)`.
+    pub(crate) fn open(dir: &Path) -> Result<Self> {
+        let index = Index::open_in_dir(dir)
+            .with_context(|| format!("Failed to open B3 index {}", dir.display()))?;
+        register_tokenizers(&index);
+        let schema = index.schema();
+        let f = |name: &str| schema.get_field(name).with_context(|| format!("B3 field {name}"));
+        let metrics: B3BuildMetrics =
+            serde_json::from_slice(&std::fs::read(dir.join(B3_METRICS_FILE))?)?;
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()?;
+        Ok(Self {
+            f_abs_path: f("abs_path")?,
+            f_blake3: f("content_blake3")?,
+            f_filename_display: f("filename_display")?,
+            f_badge_stored: f("badge_stored")?,
+            f_filename_exact: f("filename_exact")?,
+            f_filename: f("filename")?,
+            f_folder_path: f("folder_path")?,
+            f_geo_provenance: f("geo_provenance")?,
+            f_header: f("header")?,
+            f_body: f("body")?,
+            index,
+            reader,
+            metrics,
+            _temp_dir: None,
         })
     }
 
@@ -647,7 +668,10 @@ fn process_single_file_for_b3(
     prov_reader: &dyn ProvenanceReader,
 ) -> FileProcessOutcome {
     let modality = classify_modality(path);
-    if modality == FileModality::Unsupported {
+    let is_hidden = path
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with('.'));
+    if modality == FileModality::Unsupported && is_hidden {
         return FileProcessOutcome::Ignored;
     }
 
@@ -877,8 +901,49 @@ fn process_single_file_for_b3(
             }))
         }
 
-        FileModality::Unsupported => FileProcessOutcome::Ignored,
+        // Unknown formats (.pbix, .zip, .key, .doc …): never parsed, but findable by name/folder.
+        FileModality::Unsupported => {
+            let ext = path
+                .extension()
+                .map(|e| e.to_string_lossy().to_uppercase())
+                .unwrap_or_else(|| "Datei".to_string());
+            FileProcessOutcome::Indexed(Box::new(ExtractedB3Doc {
+                abs_path: path.to_string_lossy().into_owned(),
+                content_blake3: b3,
+                filename,
+                folder_path,
+                geo_provenance: geo_prov_parts.join(" "),
+                header: String::new(),
+                body: String::new(),
+                badge: format!("{ext} · nur Name"),
+                was_fast_doc: false,
+                was_ocr_pdf: false,
+                was_dual_doc_photo: false,
+                was_visual_photo: false,
+                was_geocoded: false,
+                had_provenance,
+                event_date: None,
+                mtime_date,
+                place_tokens,
+            }))
+        }
     }
+}
+
+fn register_tokenizers(index: &Index) {
+    index.tokenizers().register(TOK_EXACT_ID, ExactIdTokenizer);
+    index.tokenizers().register(
+        TOK_MULTILINGUAL_INDEX,
+        MultilingualFulltextTokenizer {
+            expand_german_digraphs: true,
+        },
+    );
+    index.tokenizers().register(
+        TOK_MULTILINGUAL_QUERY,
+        MultilingualFulltextTokenizer {
+            expand_german_digraphs: false,
+        },
+    );
 }
 
 fn sanitize_query_for_bm25f(raw: &str) -> String {
@@ -951,5 +1016,23 @@ mod tests {
 
         let r2 = idx.search("Muenchen Hausgeraete", 5).unwrap();
         assert_eq!(r2[0].filename, "praxis_b.txt");
+    }
+
+    #[test]
+    fn b3_finds_notebook_sources_and_unknown_formats_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let nb = r##"{"cells":[{"cell_type":"markdown","source":["# Walmart Umsatzprognose\n"]},
+            {"cell_type":"code","source":"df = load()","outputs":[{"data":{"image/png":"iVBORw0KGgoAAAANSUhEUgAA"}}]}]}"##;
+        std::fs::write(dir.path().join("analysis.ipynb"), nb).unwrap();
+        std::fs::write(dir.path().join("Energiemonitor_Dashboard.pbix"), [0u8, 1, 2, 3]).unwrap();
+        std::fs::write(dir.path().join(".hidden.tmp"), "x").unwrap();
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let idx = B3FulltextIndex::build_for_corpus(dir.path(), &repo_root, None).unwrap();
+
+        assert_eq!(idx.search("Walmart Umsatzprognose", 5).unwrap()[0].filename, "analysis.ipynb");
+        assert!(idx.search("iVBORw0KGgoAAAANSUhEUgAA", 5).unwrap().is_empty());
+        let pb = idx.search("Energiemonitor Dashboard", 5).unwrap();
+        assert_eq!(pb[0].filename, "Energiemonitor_Dashboard.pbix");
+        assert_eq!(idx.build_metrics().indexed_files, 2);
     }
 }
