@@ -17,5 +17,6 @@ pub use offline::{enforce_offline_runtime, verify_offline_env, OfflineRuntimeRep
 pub use paths::RuntimePaths;
 pub use storage::{
     compute_blake3_hex, compute_file_blake3_hex, verify_ciphertext_on_disk, ChunkInput,
-    ContentBlobInput, EncryptedStore, FileRecordInput, QueuePass, QueueStage, StoreStats,
+    ContentBlobInput, EncryptedStore, FileRecordInput, QueueBreakdown, QueueJobRecord, QueuePass,
+    QueueStage, QueueStatus, StoreStats,
 };

@@ -121,6 +121,60 @@ impl QueueStage {
             Self::TextEmbed => "text_embed",
         }
     }
+
+    pub fn from_str(raw: &str) -> Option<Self> {
+        match raw {
+            "metadata" => Some(Self::Metadata),
+            "fast_text" => Some(Self::FastText),
+            "photo_siglip2" => Some(Self::PhotoSiglip2),
+            "ocr" => Some(Self::Ocr),
+            "text_embed" => Some(Self::TextEmbed),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QueueStatus {
+    Pending,
+    Processing,
+    Done,
+    SkippedSecret,
+    SkippedCloudStub,
+    Failed,
+}
+
+impl QueueStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Processing => "processing",
+            Self::Done => "done",
+            Self::SkippedSecret => "skipped_secret",
+            Self::SkippedCloudStub => "skipped_cloud_stub",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueJobRecord {
+    pub job_id: i64,
+    pub abs_path: String,
+    pub pass: QueuePass,
+    pub stage: QueueStage,
+    pub priority: i32,
+    pub attempts: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct QueueBreakdown {
+    pub pending: u64,
+    pub processing: u64,
+    pub done: u64,
+    pub skipped_secret: u64,
+    pub skipped_cloud_stub: u64,
+    pub failed: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -369,6 +423,246 @@ impl EncryptedStore {
             params![abs_path, pass as i64, stage.as_str(), priority, now],
         )?;
         Ok(())
+    }
+
+    pub fn record_queue_status(
+        &self,
+        abs_path: &str,
+        pass: QueuePass,
+        stage: QueueStage,
+        status: QueueStatus,
+        note: Option<&str>,
+    ) -> Result<()> {
+        let now = unix_now_secs();
+        self.conn.execute(
+            "INSERT INTO index_queue (abs_path, pass, stage, status, priority, last_error, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)
+             ON CONFLICT(abs_path, stage) DO UPDATE SET
+                status = excluded.status,
+                last_error = excluded.last_error,
+                updated_at = excluded.updated_at",
+            params![abs_path, pass as i64, stage.as_str(), status.as_str(), note, now],
+        )?;
+        Ok(())
+    }
+
+    /// Executes `f` inside an atomic SQLite `IMMEDIATE` transaction for fast batched ingestion.
+    pub fn with_transaction<T, F>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&Self) -> Result<T>,
+    {
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        match f(self) {
+            Ok(val) => {
+                self.conn.execute_batch("COMMIT;")?;
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(err)
+            }
+        }
+    }
+
+    /// Resets any jobs stranded in `'processing'` from a previous interrupted run back to `'pending'`.
+    pub fn reset_interrupted_jobs(&self) -> Result<usize> {
+        let now = unix_now_secs();
+        let count = self.conn.execute(
+            "UPDATE index_queue SET status = 'pending', updated_at = ?1 WHERE status = 'processing'",
+            params![now],
+        )?;
+        Ok(count)
+    }
+
+    /// Atomically claims up to `limit` pending jobs (optionally filtered by `stage`), marking them `'processing'`.
+    pub fn claim_next_jobs(
+        &self,
+        stage_filter: Option<QueueStage>,
+        limit: usize,
+    ) -> Result<Vec<QueueJobRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.with_transaction(|store| {
+            let mut jobs = Vec::new();
+            if let Some(st) = stage_filter {
+                let mut stmt = store.conn.prepare(
+                    "SELECT job_id, abs_path, pass, stage, priority, attempts
+                     FROM index_queue
+                     WHERE status = 'pending' AND stage = ?1
+                     ORDER BY pass ASC, priority DESC, job_id ASC
+                     LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![st.as_str(), limit as i64], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i32>(4)?,
+                        r.get::<_, i64>(5)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (job_id, abs_path, pass_num, stage_str, priority, attempts) = row?;
+                    if let Some(parsed_stage) = QueueStage::from_str(&stage_str) {
+                        jobs.push(QueueJobRecord {
+                            job_id,
+                            abs_path,
+                            pass: if pass_num == 1 {
+                                QueuePass::Pass1Metadata
+                            } else {
+                                QueuePass::Pass2Deep
+                            },
+                            stage: parsed_stage,
+                            priority,
+                            attempts: (attempts + 1) as u32,
+                        });
+                    }
+                }
+            } else {
+                let mut stmt = store.conn.prepare(
+                    "SELECT job_id, abs_path, pass, stage, priority, attempts
+                     FROM index_queue
+                     WHERE status = 'pending'
+                     ORDER BY pass ASC, priority DESC, job_id ASC
+                     LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![limit as i64], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i32>(4)?,
+                        r.get::<_, i64>(5)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (job_id, abs_path, pass_num, stage_str, priority, attempts) = row?;
+                    if let Some(parsed_stage) = QueueStage::from_str(&stage_str) {
+                        jobs.push(QueueJobRecord {
+                            job_id,
+                            abs_path,
+                            pass: if pass_num == 1 {
+                                QueuePass::Pass1Metadata
+                            } else {
+                                QueuePass::Pass2Deep
+                            },
+                            stage: parsed_stage,
+                            priority,
+                            attempts: (attempts + 1) as u32,
+                        });
+                    }
+                }
+            }
+
+            let now = unix_now_secs();
+            for j in &jobs {
+                store.conn.execute(
+                    "UPDATE index_queue
+                     SET status = 'processing', attempts = attempts + 1, updated_at = ?1
+                     WHERE job_id = ?2",
+                    params![now, j.job_id],
+                )?;
+            }
+            Ok(jobs)
+        })
+    }
+
+    pub fn complete_job(
+        &self,
+        job_id: i64,
+        status: QueueStatus,
+        last_error: Option<&str>,
+    ) -> Result<()> {
+        let now = unix_now_secs();
+        self.conn.execute(
+            "UPDATE index_queue SET status = ?1, last_error = ?2, updated_at = ?3 WHERE job_id = ?4",
+            params![status.as_str(), last_error, now, job_id],
+        )?;
+        Ok(())
+    }
+
+    /// Purges every trace of `abs_path` from `files` and `index_queue` (and orphaned `content_blobs`)
+    /// if Layer-2 content inspection discovers a secret inside a normal-named file!
+    pub fn purge_secret_path(&self, abs_path: &str) -> Result<()> {
+        self.with_transaction(|store| {
+            let maybe_b3: Option<String> = store
+                .conn
+                .query_row(
+                    "SELECT content_blake3 FROM files WHERE abs_path = ?1",
+                    params![abs_path],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+
+            store
+                .conn
+                .execute("DELETE FROM files WHERE abs_path = ?1", params![abs_path])?;
+            store.conn.execute(
+                "DELETE FROM index_queue WHERE abs_path = ?1",
+                params![abs_path],
+            )?;
+
+            if let Some(b3) = maybe_b3 {
+                let remaining_refs: i64 = store.conn.query_row(
+                    "SELECT COUNT(*) FROM files WHERE content_blake3 = ?1",
+                    params![b3],
+                    |r| r.get(0),
+                )?;
+                if remaining_refs == 0 {
+                    store.conn.execute(
+                        "DELETE FROM content_blobs WHERE content_blake3 = ?1",
+                        params![b3],
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Returns `true` if `content_blake3` already has parsed text chunks stored in `SQLCipher`
+    /// (enabling `< 1 ms` move/rename/copy invariance without re-parsing!).
+    pub fn has_chunks_for_blake3(&self, content_blake3: &str) -> Result<bool> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM chunks WHERE content_blake3 = ?1",
+            params![content_blake3],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn mark_file_pass2_done(&self, abs_path: &str) -> Result<()> {
+        let now = unix_now_secs();
+        self.conn.execute(
+            "UPDATE files SET pass2_indexed_at = ?1 WHERE abs_path = ?2",
+            params![now, abs_path],
+        )?;
+        Ok(())
+    }
+
+    pub fn queue_breakdown(&self) -> Result<QueueBreakdown> {
+        let mut out = QueueBreakdown::default();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT status, COUNT(*) FROM index_queue GROUP BY status")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (status, cnt) = row?;
+            let c = cnt as u64;
+            match status.as_str() {
+                "pending" => out.pending = c,
+                "processing" => out.processing = c,
+                "done" => out.done = c,
+                "skipped_secret" => out.skipped_secret = c,
+                "skipped_cloud_stub" => out.skipped_cloud_stub = c,
+                "failed" => out.failed = c,
+                _ => {}
+            }
+        }
+        Ok(out)
     }
 
     pub fn save_watcher_checkpoint(

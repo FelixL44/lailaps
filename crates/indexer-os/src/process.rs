@@ -113,6 +113,58 @@ pub fn current_memory_footprint_bytes() -> Option<u64> {
     }
 }
 
+/// Detects whether the machine is currently running on battery power so background indexing
+/// can automatically throttle worker thread concurrency (PLAN.md §5).
+pub fn is_on_battery_power() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use core_foundation::base::{CFRelease, CFTypeRef, TCFType};
+        use core_foundation::string::{CFString, CFStringRef};
+
+        #[link(name = "IOKit", kind = "framework")]
+        unsafe extern "C" {
+            fn IOPSCopyPowerSourcesInfo() -> CFTypeRef;
+            fn IOPSGetProvidingPowerSourceType(blob: CFTypeRef) -> CFStringRef;
+        }
+
+        // SAFETY: IOKit power-source query returns an owned CFTypeRef and a borrowed CFStringRef.
+        unsafe {
+            let blob = IOPSCopyPowerSourcesInfo();
+            if blob.is_null() {
+                return false;
+            }
+            let ps_type = IOPSGetProvidingPowerSourceType(blob);
+            let on_battery = if !ps_type.is_null() {
+                let s = CFString::wrap_under_get_rule(ps_type).to_string();
+                s.contains("Battery")
+            } else {
+                false
+            };
+            CFRelease(blob);
+            return on_battery;
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+        // SAFETY: Zero-initialized SYSTEM_POWER_STATUS struct filled by Win32 GetSystemPowerStatus.
+        unsafe {
+            let mut sps: SYSTEM_POWER_STATUS = std::mem::zeroed();
+            if GetSystemPowerStatus(&mut sps) != 0 {
+                // ACLineStatus == 0 means Offline (Battery)
+                return sps.ACLineStatus == 0;
+            }
+        }
+        return false;
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
+}
+
 /// Creates a private index/runtime directory with `0700` permissions (Unix) and marks it
 /// excluded from unencrypted Time Machine backups on macOS (PLAN.md Section 6).
 pub fn secure_private_dir(path: &Path) -> Result<()> {

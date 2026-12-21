@@ -19,12 +19,14 @@ zeroize.workspace = true
 libc.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.9"
 security-framework = "2.11"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security_Cryptography",
+    "Win32_System_Power",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ] }

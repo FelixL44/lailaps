@@ -22,6 +22,7 @@ pub use keystore::{
 };
 pub use ocr::{default_ocr_engine, OcrBlock, OcrEngine, OcrOutput};
 pub use process::{
-    current_memory_footprint_bytes, enter_background_indexing_mode, secure_private_dir,
+    current_memory_footprint_bytes, enter_background_indexing_mode, is_on_battery_power,
+    secure_private_dir,
 };
 pub use provenance::{default_provenance_reader, CloudStubState, FileProvenance, ProvenanceReader};

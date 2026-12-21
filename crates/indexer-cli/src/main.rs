@@ -17,6 +17,7 @@ use indexer_eval::{
     EvalRunConfig, FilenameProbeSystem, NullSearchSystem, OracleSearchSystem, RankedFileHit,
     SearchSystem, SplitSelection, SystemCostSummary,
 };
+use indexer_ingest::{run_ingestion_pipeline, IngestionConfig};
 use indexer_ipc::{send_request, serve_local_ipc, DaemonStatus, IpcRequest, IpcResponse};
 use indexer_os::{
     current_memory_footprint_bytes, default_fs_watcher, default_keystore, default_ocr_engine,
@@ -111,6 +112,21 @@ enum Commands {
         /// Write deterministic JSON summary report to this path.
         #[arg(long)]
         out_json: Option<PathBuf>,
+    },
+    /// Run the throttled, secret-guarded 2-pass ingestion pipeline into SQLCipher.
+    Index {
+        /// One or more root directories to crawl and index.
+        #[arg(long, num_args = 1.., required = true)]
+        roots: Vec<PathBuf>,
+        /// Optional cap on Pass-2 fast-text jobs (for interrupt/resume testing).
+        #[arg(long)]
+        max_pass2_jobs: Option<usize>,
+        /// Use an ephemeral in-memory 256-bit key and temporary SQLCipher DB (dry-run / benchmark).
+        #[arg(long)]
+        ephemeral_key: bool,
+        /// Emit machine-readable JSON ingestion summary.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -211,6 +227,12 @@ async fn async_main(command: Commands, paths: RuntimePaths) -> Result<()> {
             out_md,
             out_json,
         ),
+        Commands::Index {
+            roots,
+            max_pass2_jobs,
+            ephemeral_key,
+            json,
+        } => run_index_cmd(&paths, roots, max_pass2_jobs, ephemeral_key, json),
     }
 }
 
@@ -708,4 +730,76 @@ impl SearchSystem for B2BaselineAdapter {
             photos_per_min: m.photos_per_min,
         })
     }
+}
+
+fn run_index_cmd(
+    paths: &RuntimePaths,
+    roots: Vec<PathBuf>,
+    max_pass2_jobs: Option<usize>,
+    ephemeral_key: bool,
+    as_json: bool,
+) -> Result<()> {
+    verify_offline_env()?;
+
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_signal = Arc::clone(&cancel);
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            cancel_signal.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+
+    let keystore = resolve_keystore(ephemeral_key);
+    let master_key =
+        keystore.get_or_create_master_key(DEFAULT_KEYSTORE_SERVICE, DEFAULT_KEYSTORE_ACCOUNT)?;
+    let temp_holder = tempfile::tempdir()?;
+    let db_path = if ephemeral_key {
+        temp_holder.path().join("ephemeral_index.sqlcipher.db")
+    } else {
+        paths.sqlcipher_db_path.clone()
+    };
+
+    let store = EncryptedStore::open(&db_path, &master_key)?;
+    let provenance = default_provenance_reader();
+
+    let mut cfg = IngestionConfig::new(roots);
+    cfg.max_pass2_jobs = max_pass2_jobs;
+
+    let summary = run_ingestion_pipeline(&store, provenance.as_ref(), &cfg, Some(&cancel))?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+    } else {
+        println!("==> indexer-pur 2-Pass Ingestion Summary");
+        println!(
+            "  Pass 1 crawl       : {:.1} ms ({} local files, {} cloud stubs, {} EXIF headers, {} path secrets blocked, {} dirs pruned)",
+            summary.pass1.elapsed_ms,
+            summary.pass1.indexed_local_files,
+            summary.pass1.cloud_stubs_metadata_only,
+            summary.pass1.exif_headers_extracted,
+            summary.pass1.blocked_path_secrets,
+            summary.pass1.pruned_directories,
+        );
+        println!(
+            "  Pass 2 fast-text   : {:.1} ms ({} parsed @ {:.2} ms/doc, {} chunks, {} escalated to OCR, {} content secrets purged, {} BLAKE3 cache hits, battery_throttled={})",
+            summary.pass2.elapsed_ms,
+            summary.pass2.parsed_documents,
+            summary.pass2.avg_parse_ms,
+            summary.pass2.written_chunks,
+            summary.pass2.escalated_to_ocr,
+            summary.pass2.blocked_content_secrets,
+            summary.pass2.blake3_cache_hits,
+            summary.pass2.battery_throttled,
+        );
+        println!(
+            "  Queue status       : done={}, pending={} (OCR/SigLIP2/Embed), skipped_cloud_stub={}, failed={}",
+            summary.queue.done,
+            summary.queue.pending,
+            summary.queue.skipped_cloud_stub,
+            summary.queue.failed,
+        );
+        if let Some(ram) = summary.phys_footprint_mib {
+            println!("  phys_footprint RAM : {:.2} MiB", ram);
+        }
+    }
+    Ok(())
 }
