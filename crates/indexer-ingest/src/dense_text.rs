@@ -130,6 +130,16 @@ impl DenseTextIndex {
             .with_context(|| format!("Failed to canonicalize {}", corpus_root.display()))?;
         let embedder = TextEmbedder::load(workspace_root, cfg.model, cfg.dims)?;
         let (outcomes, _blocked) = extract_corpus_docs(&canonical_root, workspace_root)?;
+        Self::build_from_outcomes(&outcomes, embedder, cfg, t0)
+    }
+
+    /// Embeds already-extracted documents (shared with the hybrid `S4`/`S5` stages).
+    pub(crate) fn build_from_outcomes(
+        outcomes: &[FileProcessOutcome],
+        embedder: TextEmbedder,
+        cfg: DenseStageConfig,
+        t0: Instant,
+    ) -> Result<Self> {
 
         let mut seen = HashSet::new();
         let mut docs = Vec::new();
@@ -137,6 +147,7 @@ impl DenseTextIndex {
         let mut indexed_files = 0usize;
         for o in outcomes {
             let FileProcessOutcome::Indexed(d) = o else { continue };
+            let d = d.as_ref().clone();
             indexed_files += 1;
             // Dense = text only; text-free photos are left to SigLIP 2 (S4).
             if d.body.trim().is_empty() || !seen.insert(d.content_blake3.clone()) {

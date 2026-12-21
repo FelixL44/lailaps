@@ -9,12 +9,14 @@
 
 pub mod bm25f_fulltext;
 pub mod dense_text;
+pub mod hybrid;
 pub mod parsers;
 pub mod pipeline;
 pub mod secret_guard;
 
 pub use bm25f_fulltext::{B3BuildMetrics, B3FulltextIndex, DUAL_INDEX_MIN_OCR_WORDS};
 pub use dense_text::{DenseBuildMetrics, DenseRepresentation, DenseStageConfig, DenseTextIndex};
+pub use hybrid::{Calibration, HybridBuildMetrics, HybridIndex, HybridMode};
 pub use parsers::{
     build_identity_header_and_chunks, classify_modality, detect_language_deterministic,
     extract_content_event_date, parse_fast_path_document, strip_html_fast, FastParseOutput,

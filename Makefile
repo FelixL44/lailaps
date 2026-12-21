@@ -1,4 +1,4 @@
-.PHONY: build setup verify test verify-sandbox corpus-public eval-public eval-dense
+.PHONY: build setup verify test verify-sandbox corpus-public eval-public eval-dense eval-hybrid
 
 build:
 	cargo build --release -p indexer-cli
@@ -81,3 +81,16 @@ eval-dense: build
 	uv run --project eval --python 3.12 python eval/compare_reports.py \
 		eval/public/reports/dev_b3.json $(foreach s,$(DENSE_STAGES),eval/public/reports/dev_$(s).json) \
 		--out-md eval/public/reports/dev_dense_ablation_table.md
+
+# FEL-201: S4 hybrid (B3 + Qwen3 + SigLIP 2) and S5 priors; calibration is fitted on `dev` only
+HYBRID_STAGES := s4-rrf s4-calibrated s5-mtime s5-priors
+eval-hybrid: build
+	@test -d eval/public/corpus || uv run --project eval --python 3.12 python eval/make_messy_corpus.py --target-files 3000
+	for s in $(HYBRID_STAGES); do \
+		./target/release/indexer-pur eval --queries eval/public/queries.jsonl --corpus eval/public/corpus \
+			--stage $$s --split dev --out-md eval/public/reports/dev_$$s.md --out-json eval/public/reports/dev_$$s.json || exit 1; \
+	done
+	uv run --project eval --python 3.12 python eval/compare_reports.py \
+		eval/public/reports/dev_b3.json eval/public/reports/dev_s3-split-context.json \
+		$(foreach s,$(HYBRID_STAGES),eval/public/reports/dev_$(s).json) \
+		--out-md eval/public/reports/dev_hybrid_ablation_table.md

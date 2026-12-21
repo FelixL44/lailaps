@@ -18,7 +18,8 @@ use indexer_eval::{
     SearchSystem, SplitSelection, SystemCostSummary,
 };
 use indexer_ingest::{
-    run_ingestion_pipeline, B3FulltextIndex, DenseStageConfig, DenseTextIndex, IngestionConfig,
+    run_ingestion_pipeline, B3FulltextIndex, DenseStageConfig, DenseTextIndex, HybridIndex,
+    HybridMode, IngestionConfig,
 };
 use indexer_ipc::{send_request, serve_local_ipc, DaemonStatus, IpcRequest, IpcResponse};
 use indexer_os::{
@@ -96,7 +97,7 @@ enum Commands {
         /// Root directory of the evaluated file/photo corpus.
         #[arg(long)]
         corpus: PathBuf,
-        /// Retrieval stage to evaluate (`b0`–`b3`, `s1`, `s2-1024`, `s2-512`, `s3-doc-vector`, `s3-split-context`, `oracle`, `null`, `filename-probe`).
+        /// Retrieval stage to evaluate (`b0`–`b3`, `s1`, `s2-1024`, `s2-512`, `s3-doc-vector`, `s3-split-context`, `s4-rrf`, `s4-calibrated`, `s5-mtime`, `s5-priors`, `oracle`, `null`, `filename-probe`).
         #[arg(long, value_enum, default_value_t = EvalStageArg::B2)]
         stage: EvalStageArg,
         /// Dataset split to evaluate (`dev` by default; `test` is frozen per AGENTS.md Rule 4).
@@ -148,6 +149,10 @@ enum EvalStageArg {
     S2Dim512,
     S3DocVector,
     S3SplitContext,
+    S4Rrf,
+    S4Calibrated,
+    S5Mtime,
+    S5Priors,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -690,6 +695,16 @@ fn run_eval_cmd(
         EvalStageArg::S3SplitContext => {
             dense_stage(corpus_dir, paths, DenseStageConfig::S3_SPLIT_CONTEXT)?
         }
+        EvalStageArg::S4Rrf => hybrid_stage(corpus_dir, paths, HybridMode::Rrf, &queries, out_json.as_ref())?,
+        EvalStageArg::S4Calibrated => {
+            hybrid_stage(corpus_dir, paths, HybridMode::Calibrated, &queries, out_json.as_ref())?
+        }
+        EvalStageArg::S5Mtime => {
+            hybrid_stage(corpus_dir, paths, HybridMode::PriorsMtime, &queries, out_json.as_ref())?
+        }
+        EvalStageArg::S5Priors => {
+            hybrid_stage(corpus_dir, paths, HybridMode::PriorsEvent, &queries, out_json.as_ref())?
+        }
     };
 
     let report = run_evaluation(system_box.as_ref(), &queries, &corpus, &cfg)?;
@@ -793,6 +808,67 @@ fn dense_stage(
         &paths.root_dir,
         cfg,
     )?)))
+}
+
+fn hybrid_stage(
+    corpus_dir: &std::path::Path,
+    paths: &RuntimePaths,
+    mode: HybridMode,
+    queries: &[EvalQuery],
+    out_json: Option<&PathBuf>,
+) -> Result<Box<dyn SearchSystem>> {
+    let mut idx = HybridIndex::build_for_corpus(corpus_dir, &paths.root_dir, mode)?;
+    if mode.needs_calibration() {
+        // Always fit on `dev` only, whatever split is evaluated, so `test` never leaks into tuning.
+        let dev: Vec<(String, std::collections::HashSet<String>)> = queries
+            .iter()
+            .filter(|q| q.split == indexer_eval::EvalSplit::Dev)
+            .map(|q| {
+                let rel = q
+                    .qrels
+                    .iter()
+                    .filter(|r| r.grade >= 1)
+                    .map(|r| r.content_blake3.clone())
+                    .collect();
+                (q.query.clone(), rel)
+            })
+            .collect();
+        let cal = idx.fit_calibration(&dev)?;
+        // Aggregate Platt parameters only (no queries, paths or hashes).
+        if let Some(p) = out_json {
+            std::fs::write(p.with_extension("calibration.json"), serde_json::to_string_pretty(cal)?)?;
+        }
+    }
+    Ok(Box::new(HybridAdapter(idx)))
+}
+
+struct HybridAdapter(HybridIndex);
+
+impl SearchSystem for HybridAdapter {
+    fn stage_id(&self) -> &str {
+        self.0.stage_id()
+    }
+
+    fn search(&self, query: &EvalQuery, top_k: usize) -> Result<Vec<RankedFileHit>> {
+        let hits = self.0.search(&query.query, top_k)?;
+        Ok(hits
+            .into_iter()
+            .map(|h| RankedFileHit::ContentBlake3(h.content_blake3))
+            .collect())
+    }
+
+    fn system_cost_override(&self) -> Option<SystemCostSummary> {
+        let m = self.0.build_metrics();
+        Some(SystemCostSummary {
+            phys_footprint_mib: None,
+            peak_index_ram_mib: m.peak_ram_mib,
+            index_disk_mib: Some(m.index_disk_bytes as f64 / (1024.0 * 1024.0)),
+            kb_per_file: Some(m.kb_per_file),
+            corpus_files: m.indexed_files,
+            docs_per_min: Some(m.text_docs_per_min),
+            photos_per_min: Some(m.photos_per_min),
+        })
+    }
 }
 
 struct DenseAdapter(DenseTextIndex);

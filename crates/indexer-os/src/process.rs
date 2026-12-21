@@ -2,14 +2,14 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-/// Applies strict background CPU/IO throttling for indexing worker threads/processes
+/// Applies strict background CPU/IO throttling to the **calling thread only**
 /// (AGENTS.md Rule 6: `QOS_CLASS_BACKGROUND` + `PRIO_DARWIN_BG` on macOS,
-/// `BELOW_NORMAL_PRIORITY_CLASS` / `PROCESS_MODE_BACKGROUND_BEGIN` on Windows).
+/// `THREAD_MODE_BACKGROUND_BEGIN` on Windows). Call it from indexing worker threads.
 pub fn enter_background_indexing_mode() -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         const QOS_CLASS_BACKGROUND: libc::c_uint = 0x09;
-        const PRIO_DARWIN_PROCESS: libc::c_int = 4;
+        const PRIO_DARWIN_THREAD: libc::c_int = 3;
         const PRIO_DARWIN_BG: libc::c_int = 0x1000;
 
         unsafe extern "C" {
@@ -19,10 +19,12 @@ pub fn enter_background_indexing_mode() -> Result<()> {
             ) -> libc::c_int;
         }
 
-        // SAFETY: Valid QoS enum value applied solely to the calling thread/process.
+        // Thread-scoped on purpose: a process-wide PRIO_DARWIN_BG would also throttle the live
+        // search path (daemon) to E-cores forever once any indexing worker started.
+        // SAFETY: Valid QoS / priority values applied solely to the calling thread.
         unsafe {
             let _ = pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
-            let _ = libc::setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG);
+            let _ = libc::setpriority(PRIO_DARWIN_THREAD, 0, PRIO_DARWIN_BG);
         }
         return Ok(());
     }
@@ -30,11 +32,12 @@ pub fn enter_background_indexing_mode() -> Result<()> {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::System::Threading::{
-            GetCurrentProcess, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS,
+            GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
         };
-        // SAFETY: Applies below-normal priority class to our own process handle.
+        // Thread-scoped (background CPU + I/O priority) so the search path stays at normal priority.
+        // SAFETY: Pseudo-handle of the calling thread; no ownership transfer.
         unsafe {
-            let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
         }
         return Ok(());
     }

@@ -23,6 +23,7 @@ use indexer_search::{
     ascii_fold_lowercase, is_stopword, provenance_domain_tokens, read_fast_exif,
     temporal_date_tokens, OfflineGeoResolver, SearchResultHit,
 };
+use indexer_search::priors::unix_secs_to_ymd;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tantivy::collector::TopDocs;
@@ -239,6 +240,7 @@ impl TokenStream for VecStream {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ExtractedB3Doc {
     pub(crate) abs_path: String,
     pub(crate) content_blake3: String,
@@ -254,8 +256,15 @@ pub(crate) struct ExtractedB3Doc {
     pub(crate) was_visual_photo: bool,
     pub(crate) was_geocoded: bool,
     pub(crate) had_provenance: bool,
+    /// Content date (`YYYY-MM-DD`): page-1/OCR date for docs, EXIF `DateTimeOriginal` for photos.
+    pub(crate) event_date: Option<String>,
+    /// File-system `mtime` as `YYYY-MM-DD` (the naive, often copy-corrupted date; `S5` ablation).
+    pub(crate) mtime_date: Option<String>,
+    /// Place tokens only (offline geocoder / download domain) for the geo prior.
+    pub(crate) place_tokens: String,
 }
 
+#[derive(Clone)]
 pub(crate) enum FileProcessOutcome {
     Indexed(Box<ExtractedB3Doc>),
     BlockedSecret,
@@ -290,8 +299,18 @@ impl B3FulltextIndex {
     ) -> Result<Self> {
         let canonical_root = std::fs::canonicalize(corpus_root)
             .with_context(|| format!("Failed to canonicalize {}", corpus_root.display()))?;
+        let t0 = Instant::now();
+        let (outcomes, blocked_secrets) = extract_corpus_docs(&canonical_root, workspace_root)?;
+        Self::build_from_outcomes(outcomes, blocked_secrets, persist_dir, t0)
+    }
 
-
+    /// Commits already-extracted documents (shared with the hybrid `S4`/`S5` stages).
+    pub(crate) fn build_from_outcomes(
+        outcomes: Vec<FileProcessOutcome>,
+        mut blocked_secrets: usize,
+        persist_dir: Option<&Path>,
+        t0: Instant,
+    ) -> Result<Self> {
         let (index_dir, temp_guard) = match persist_dir {
             Some(dir) => {
                 if dir.exists() {
@@ -362,10 +381,6 @@ impl B3FulltextIndex {
                 expand_german_digraphs: false,
             },
         );
-
-        let t0 = Instant::now();
-
-        let (outcomes, mut blocked_secrets) = extract_corpus_docs(&canonical_root, workspace_root)?;
 
         // 3. Commit non-secret documents to Tantivy
         let mut writer = index.writer(48 * 1024 * 1024)?;
@@ -669,6 +684,12 @@ fn process_single_file_for_b3(
             &prov.where_from_urls,
         ));
     }
+    let mut place_tokens = geo_prov_parts.first().cloned().unwrap_or_default();
+    let mtime_date = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| unix_secs_to_ymd(d.as_secs() as i64));
 
     match modality {
         FileModality::FastPathDocument | FileModality::PdfDocument => {
@@ -750,6 +771,9 @@ fn process_single_file_for_b3(
                 was_visual_photo: false,
                 was_geocoded: false,
                 had_provenance,
+                event_date: parsed.event_date,
+                mtime_date,
+                place_tokens,
             }))
         }
 
@@ -763,6 +787,8 @@ fn process_single_file_for_b3(
                     if let Some(resolved) = geocoder.resolve(lat, lon) {
                         was_geocoded = true;
                         geo_badge_parts.push(resolved.display_label);
+                        place_tokens.push(' ');
+                        place_tokens.push_str(&resolved.search_tokens);
                         geo_prov_parts.push(resolved.search_tokens);
                     }
                 }
@@ -842,6 +868,12 @@ fn process_single_file_for_b3(
                 was_visual_photo: !was_dual_doc_photo,
                 was_geocoded,
                 had_provenance,
+                event_date: exif_opt
+                    .as_ref()
+                    .and_then(|e| e.date_iso.as_deref())
+                    .map(|d| d.chars().take(10).collect()),
+                mtime_date,
+                place_tokens,
             }))
         }
 
