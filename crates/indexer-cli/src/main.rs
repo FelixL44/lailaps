@@ -17,7 +17,7 @@ use indexer_eval::{
     EvalRunConfig, FilenameProbeSystem, NullSearchSystem, OracleSearchSystem, RankedFileHit,
     SearchSystem, SplitSelection, SystemCostSummary,
 };
-use indexer_ingest::{run_ingestion_pipeline, IngestionConfig};
+use indexer_ingest::{run_ingestion_pipeline, B3FulltextIndex, IngestionConfig};
 use indexer_ipc::{send_request, serve_local_ipc, DaemonStatus, IpcRequest, IpcResponse};
 use indexer_os::{
     current_memory_footprint_bytes, default_fs_watcher, default_keystore, default_ocr_engine,
@@ -138,6 +138,7 @@ enum EvalStageArg {
     B0,
     B1,
     B2,
+    B3,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -668,6 +669,11 @@ fn run_eval_cmd(
             corpus_dir,
             None,
         )?)),
+        EvalStageArg::B3 => Box::new(B3BaselineAdapter(B3FulltextIndex::build_for_corpus(
+            corpus_dir,
+            &paths.root_dir,
+            None,
+        )?)),
     };
 
     let report = run_evaluation(system_box.as_ref(), &queries, &corpus, &cfg)?;
@@ -732,6 +738,35 @@ impl SearchSystem for B2BaselineAdapter {
     }
 }
 
+struct B3BaselineAdapter(B3FulltextIndex);
+
+impl SearchSystem for B3BaselineAdapter {
+    fn stage_id(&self) -> &str {
+        "B3-fulltext-bm25f"
+    }
+
+    fn search(&self, query: &EvalQuery, top_k: usize) -> Result<Vec<RankedFileHit>> {
+        let hits = self.0.search(&query.query, top_k)?;
+        Ok(hits
+            .into_iter()
+            .map(|h| RankedFileHit::ContentBlake3(h.content_blake3))
+            .collect())
+    }
+
+    fn system_cost_override(&self) -> Option<SystemCostSummary> {
+        let m = self.0.build_metrics();
+        Some(SystemCostSummary {
+            phys_footprint_mib: None,
+            peak_index_ram_mib: m.peak_ram_mib,
+            index_disk_mib: Some(m.index_disk_bytes as f64 / (1024.0 * 1024.0)),
+            kb_per_file: Some(m.kb_per_file),
+            corpus_files: m.indexed_files,
+            docs_per_min: Some(m.docs_per_min),
+            photos_per_min: m.photos_per_min,
+        })
+    }
+}
+
 fn run_index_cmd(
     paths: &RuntimePaths,
     roots: Vec<PathBuf>,
@@ -761,11 +796,19 @@ fn run_index_cmd(
 
     let store = EncryptedStore::open(&db_path, &master_key)?;
     let provenance = default_provenance_reader();
+    let ocr_engine = default_ocr_engine();
 
     let mut cfg = IngestionConfig::new(roots);
+    cfg.workspace_root = Some(paths.root_dir.clone());
     cfg.max_pass2_jobs = max_pass2_jobs;
 
-    let summary = run_ingestion_pipeline(&store, provenance.as_ref(), &cfg, Some(&cancel))?;
+    let summary = run_ingestion_pipeline(
+        &store,
+        provenance.as_ref(),
+        Some(ocr_engine.as_ref()),
+        &cfg,
+        Some(&cancel),
+    )?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&summary)?);
     } else {
@@ -791,7 +834,15 @@ fn run_index_cmd(
             summary.pass2.battery_throttled,
         );
         println!(
-            "  Queue status       : done={}, pending={} (OCR/SigLIP2/Embed), skipped_cloud_stub={}, failed={}",
+            "  Pass 2 native OCR  : {:.1} ms ({} jobs: {} scanned PDFs, {} dual-indexed doc photos, {} visual-only photos)",
+            summary.ocr.elapsed_ms,
+            summary.ocr.processed_jobs,
+            summary.ocr.ocr_scanned_pdfs,
+            summary.ocr.dual_indexed_doc_photos,
+            summary.ocr.visual_only_photos,
+        );
+        println!(
+            "  Queue status       : done={}, pending={} (SigLIP2/TextEmbed), skipped_cloud_stub={}, failed={}",
             summary.queue.done,
             summary.queue.pending,
             summary.queue.skipped_cloud_stub,

@@ -12,9 +12,12 @@ indexer-os = { path = "../indexer-os" }
 indexer-search = { path = "../indexer-search" }
 lopdf = "0.34"
 quick-xml = "0.37"
+rayon = "1.10"
 regex = "1.11"
 serde.workspace = true
 serde_json.workspace = true
+tantivy = "0.22"
+tempfile.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 zip = { version = "2.2", default-features = false, features = ["deflate"] }

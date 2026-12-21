@@ -9,12 +9,16 @@ use indexer_core::{
 };
 use indexer_os::{
     current_memory_footprint_bytes, enter_background_indexing_mode, is_on_battery_power,
-    ProvenanceReader,
+    OcrEngine, ProvenanceReader,
 };
-use indexer_search::read_fast_exif;
+use indexer_search::{read_fast_exif, OfflineGeoResolver};
 use serde::{Deserialize, Serialize};
 
-use crate::parsers::{classify_modality, parse_fast_path_document, FileModality};
+use crate::bm25f_fulltext::DUAL_INDEX_MIN_OCR_WORDS;
+use crate::parsers::{
+    build_identity_header_and_chunks, classify_modality, detect_language_deterministic,
+    extract_content_event_date, parse_fast_path_document, FileModality, ParsedPage,
+};
 use crate::secret_guard::{
     classify_secret_path, is_excluded_binary_artifact, scan_text_for_secrets,
     should_prune_directory,
@@ -23,6 +27,7 @@ use crate::secret_guard::{
 #[derive(Debug, Clone)]
 pub struct IngestionConfig {
     pub roots: Vec<PathBuf>,
+    pub workspace_root: Option<PathBuf>,
     pub pass1_batch_size: usize,
     pub pass2_batch_size: usize,
     /// Optional cap on Pass-2 jobs processed in this invocation (for incremental/interruptible runs).
@@ -36,6 +41,7 @@ impl IngestionConfig {
     pub fn new(roots: Vec<PathBuf>) -> Self {
         Self {
             roots,
+            workspace_root: None,
             pass1_batch_size: 128,
             pass2_batch_size: 32,
             max_pass2_jobs: None,
@@ -76,10 +82,22 @@ pub struct Pass2Report {
     pub avg_parse_ms: f64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OcrPassReport {
+    pub elapsed_ms: f64,
+    pub processed_jobs: usize,
+    pub ocr_scanned_pdfs: usize,
+    pub dual_indexed_doc_photos: usize,
+    pub visual_only_photos: usize,
+    pub blocked_content_secrets: usize,
+    pub failed_jobs: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IngestionSummary {
     pub pass1: Pass1Report,
     pub pass2: Pass2Report,
+    pub ocr: OcrPassReport,
     pub queue: QueueBreakdown,
     pub phys_footprint_mib: Option<f64>,
 }
@@ -98,6 +116,7 @@ struct PendingPass1Item {
     exif_datetime: Option<String>,
     exif_lat: Option<f64>,
     exif_lon: Option<f64>,
+    geo_resolved: Option<String>,
     modality: FileModality,
 }
 
@@ -115,6 +134,10 @@ pub fn run_pass1_crawl(
     }
 
     let t0 = Instant::now();
+    let geocoder = config
+        .workspace_root
+        .as_deref()
+        .and_then(|r| OfflineGeoResolver::load_from_workspace(r).ok());
     let mut report = Pass1Report::default();
     let mut pending_batch: Vec<PendingPass1Item> = Vec::with_capacity(config.pass1_batch_size);
 
@@ -232,21 +255,28 @@ pub fn run_pass1_crawl(
                     exif_datetime: None,
                     exif_lat: None,
                     exif_lon: None,
+                    geo_resolved: None,
                     modality,
                 });
             } else {
-                // Safe local file: compute BLAKE3 + optional 0-pixel-decode EXIF header
+                // Safe local file: compute BLAKE3 + optional 0-pixel-decode EXIF header + Offline GeoNames
                 let Ok((b3, byte_size)) = compute_file_blake3_hex(&path) else {
                     continue;
                 };
                 let mut exif_datetime = None;
                 let mut exif_lat = None;
                 let mut exif_lon = None;
+                let mut geo_resolved = None;
                 if modality == FileModality::ImageOrPhoto {
                     if let Some(ex) = read_fast_exif(&path) {
                         exif_datetime = ex.date_iso;
                         exif_lat = ex.gps_lat;
                         exif_lon = ex.gps_lon;
+                        if let (Some(g), Some(lat), Some(lon)) =
+                            (geocoder.as_ref(), exif_lat, exif_lon)
+                        {
+                            geo_resolved = g.resolve(lat, lon).map(|r| r.display_label);
+                        }
                         report.exif_headers_extracted += 1;
                     }
                 }
@@ -266,6 +296,7 @@ pub fn run_pass1_crawl(
                     exif_datetime,
                     exif_lat,
                     exif_lon,
+                    geo_resolved,
                     modality,
                 });
             }
@@ -317,7 +348,7 @@ fn flush_pass1_batch(
                 exif_datetime: item.exif_datetime.as_deref(),
                 exif_lat: item.exif_lat,
                 exif_lon: item.exif_lon,
-                geo_resolved: None,
+                geo_resolved: item.geo_resolved.as_deref(),
             })?;
 
             if item.is_cloud_stub {
@@ -537,20 +568,213 @@ pub fn run_pass2_fast_text_worker(
     Ok(report)
 }
 
+/// Pass 2 Stage-2 OCR Worker: Processes pending `QueueStage::Ocr` jobs for `< 50`-char scanned
+/// PDFs and photos/images (dual-indexing photos with `>= 10` OCR words into `chunks`).
+pub fn run_pass2_ocr_worker(
+    store: &EncryptedStore,
+    provenance: &dyn ProvenanceReader,
+    ocr_engine: &dyn OcrEngine,
+    config: &IngestionConfig,
+    cancel: Option<&AtomicBool>,
+) -> Result<OcrPassReport> {
+    if config.apply_background_qos {
+        enter_background_indexing_mode()?;
+    }
+
+    let t0 = Instant::now();
+    let on_battery = config.force_battery_mode.unwrap_or_else(is_on_battery_power);
+    let batch_size = if on_battery { 8 } else { 24 };
+    let mut report = OcrPassReport::default();
+
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            break;
+        }
+        let remaining = match config.max_pass2_jobs {
+            Some(max_jobs) if report.processed_jobs >= max_jobs => break,
+            Some(max_jobs) => max_jobs - report.processed_jobs,
+            None => batch_size,
+        };
+        let jobs = store.claim_next_jobs(Some(QueueStage::Ocr), batch_size.min(remaining))?;
+        if jobs.is_empty() {
+            break;
+        }
+
+        for job in jobs {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                let _ = store.complete_job(job.job_id, QueueStatus::Pending, None);
+                break;
+            }
+            report.processed_jobs += 1;
+            let path = PathBuf::from(&job.abs_path);
+
+            if classify_secret_path(&path).is_some() {
+                store.purge_secret_path(&job.abs_path)?;
+                report.blocked_content_secrets += 1;
+                continue;
+            }
+            match provenance.inspect(&path) {
+                Ok(p) if p.cloud_state.is_cloud_stub() => {
+                    store.complete_job(
+                        job.job_id,
+                        QueueStatus::SkippedCloudStub,
+                        Some("cloud_stub_ocr_skip"),
+                    )?;
+                    continue;
+                }
+                Err(e) => {
+                    store.complete_job(job.job_id, QueueStatus::Failed, Some(&e.to_string()))?;
+                    report.failed_jobs += 1;
+                    continue;
+                }
+                Ok(_) => {}
+            }
+
+            let Ok((b3, byte_size)) = compute_file_blake3_hex(&path) else {
+                store.complete_job(job.job_id, QueueStatus::Failed, Some("blake3_failed"))?;
+                report.failed_jobs += 1;
+                continue;
+            };
+
+            let modality = classify_modality(&path);
+            let ocr_res = match modality {
+                FileModality::PdfDocument => {
+                    let pages = parse_fast_path_document(&path)
+                        .map(|p| {
+                            p.pages
+                                .into_iter()
+                                .filter(|pg| pg.needs_ocr)
+                                .map(|pg| pg.page_number)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_else(|_| vec![1]);
+                    ocr_engine.recognize_pdf_pages(&path, &pages)
+                }
+                FileModality::ImageOrPhoto => ocr_engine.recognize_image(&path),
+                _ => {
+                    store.complete_job(job.job_id, QueueStatus::Done, None)?;
+                    continue;
+                }
+            };
+
+            let Ok(ocr_out) = ocr_res else {
+                store.complete_job(job.job_id, QueueStatus::Failed, Some("ocr_engine_error"))?;
+                report.failed_jobs += 1;
+                continue;
+            };
+
+            if !ocr_out.full_text.is_empty()
+                && scan_text_for_secrets(&ocr_out.full_text).is_some()
+            {
+                store.purge_secret_path(&job.abs_path)?;
+                report.blocked_content_secrets += 1;
+                continue;
+            }
+
+            let should_write_text_chunks = match modality {
+                FileModality::PdfDocument => !ocr_out.full_text.trim().is_empty(),
+                FileModality::ImageOrPhoto => ocr_out.word_count >= DUAL_INDEX_MIN_OCR_WORDS,
+                _ => false,
+            };
+
+            store.with_transaction(|tx| {
+                if should_write_text_chunks {
+                    let lang = detect_language_deterministic(&ocr_out.full_text);
+                    let ev_date = extract_content_event_date(&ocr_out.full_text, None);
+                    let page = ParsedPage {
+                        page_number: 1,
+                        text: ocr_out.full_text.clone(),
+                        alphanum_chars: ocr_out.full_text.len(),
+                        needs_ocr: false,
+                    };
+                    let (hdr, chunks) =
+                        build_identity_header_and_chunks(&[page], lang, ev_date.as_deref());
+
+                    tx.upsert_content_blob(&ContentBlobInput {
+                        content_blake3: &b3,
+                        byte_size,
+                        mime_type: None,
+                        language: Some(lang),
+                        event_date: ev_date.as_deref(),
+                        identity_header: Some(&hdr),
+                        ocr_word_count: Some(ocr_out.word_count as u32),
+                    })?;
+                    for ch in &chunks {
+                        tx.upsert_chunk(&ChunkInput {
+                            content_blake3: &b3,
+                            chunk_index: ch.chunk_index,
+                            page_number: ch.page_number,
+                            token_count: ch.token_count,
+                            text_body: &ch.text_body,
+                            vector_key: None,
+                        })?;
+                    }
+                    tx.enqueue_job(
+                        &job.abs_path,
+                        QueuePass::Pass2Deep,
+                        QueueStage::TextEmbed,
+                        5,
+                    )?;
+                } else {
+                    tx.upsert_content_blob(&ContentBlobInput {
+                        content_blake3: &b3,
+                        byte_size,
+                        mime_type: None,
+                        language: None,
+                        event_date: None,
+                        identity_header: None,
+                        ocr_word_count: Some(ocr_out.word_count as u32),
+                    })?;
+                }
+                tx.mark_file_pass2_done(&job.abs_path)?;
+                tx.complete_job(job.job_id, QueueStatus::Done, None)?;
+                Ok(())
+            })?;
+
+            match modality {
+                FileModality::PdfDocument if should_write_text_chunks => {
+                    report.ocr_scanned_pdfs += 1;
+                }
+                FileModality::ImageOrPhoto if should_write_text_chunks => {
+                    report.dual_indexed_doc_photos += 1;
+                }
+                FileModality::ImageOrPhoto => {
+                    report.visual_only_photos += 1;
+                }
+                _ => {}
+            }
+        }
+
+        if on_battery {
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    }
+
+    report.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    Ok(report)
+}
+
 pub fn run_ingestion_pipeline(
     store: &EncryptedStore,
     provenance: &dyn ProvenanceReader,
+    ocr_engine: Option<&dyn OcrEngine>,
     config: &IngestionConfig,
     cancel: Option<&AtomicBool>,
 ) -> Result<IngestionSummary> {
     let pass1 = run_pass1_crawl(store, provenance, config, cancel)?;
     let pass2 = run_pass2_fast_text_worker(store, provenance, config, cancel)?;
+    let ocr = if let Some(ocr_eng) = ocr_engine {
+        run_pass2_ocr_worker(store, provenance, ocr_eng, config, cancel)?
+    } else {
+        OcrPassReport::default()
+    };
     let queue = store.queue_breakdown()?;
     let phys_footprint_mib =
         current_memory_footprint_bytes().map(|b| b as f64 / (1024.0 * 1024.0));
     Ok(IngestionSummary {
         pass1,
         pass2,
+        ocr,
         queue,
         phys_footprint_mib,
     })

@@ -4,10 +4,16 @@
 
 pub mod bm25_metadata;
 pub mod exif_fast;
+pub mod geocoder;
 pub mod os_search;
 pub mod stopwords;
 
 pub use bm25_metadata::{B2BuildMetrics, B2MetadataIndex, SearchResultHit};
-pub use exif_fast::{read_fast_exif, FastExifMeta};
+pub use exif_fast::{is_exif_capable_extension, read_fast_exif, FastExifMeta};
+pub use geocoder::{
+    provenance_domain_tokens, temporal_date_tokens, OfflineGeoResolver, ResolvedGeo,
+};
 pub use os_search::{OsSearchBaseline, OsSearchMode};
-pub use stopwords::{clean_query_tokens, is_stopword, split_identifier_and_ascii_fold};
+pub use stopwords::{
+    ascii_fold_lowercase, clean_query_tokens, is_stopword, split_identifier_and_ascii_fold,
+};
