@@ -130,6 +130,16 @@ pub const PINNED_ARTIFACTS: &[ArtifactSpec] = &[
         },
     },
     ArtifactSpec {
+        id: "bge-m3-q8_0",
+        group: "bge-m3",
+        target_rel_path: "models/bge-m3/bge-m3-q8_0.gguf",
+        expected_size_bytes: 634_553_760,
+        expected_sha256: "aa473d51f451a22f0fcf39ba3330c14bed38a385712b1113440f69df4047a173",
+        source: ArtifactSource::RemoteHttps {
+            url: "https://huggingface.co/ggml-org/bge-m3-Q8_0-GGUF/resolve/9eba04c5d75ba5a1595e45de734d36bef4e5cb98/bge-m3-q8_0.gguf",
+        },
+    },
+    ArtifactSpec {
         id: "geonames-cities15000",
         group: "geonames",
         target_rel_path: "data/geonames/cities15000_enriched.tsv",
@@ -306,7 +316,7 @@ mod tests {
 
     #[test]
     fn manifest_entries_have_valid_64_char_sha256_pins() {
-        assert_eq!(PINNED_ARTIFACTS.len(), 10);
+        assert_eq!(PINNED_ARTIFACTS.len(), 11);
         for spec in PINNED_ARTIFACTS {
             assert_eq!(spec.expected_sha256.len(), 64, "bad sha for {}", spec.id);
             assert!(

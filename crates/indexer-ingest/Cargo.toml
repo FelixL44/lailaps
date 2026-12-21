@@ -20,6 +20,7 @@ tantivy = "0.22"
 tempfile.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+usearch = "2.26"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]

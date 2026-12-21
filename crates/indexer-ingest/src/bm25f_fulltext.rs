@@ -239,24 +239,24 @@ impl TokenStream for VecStream {
     }
 }
 
-struct ExtractedB3Doc {
-    abs_path: String,
-    content_blake3: String,
-    filename: String,
-    folder_path: String,
-    geo_provenance: String,
-    header: String,
-    body: String,
-    badge: String,
-    was_fast_doc: bool,
-    was_ocr_pdf: bool,
-    was_dual_doc_photo: bool,
-    was_visual_photo: bool,
-    was_geocoded: bool,
-    had_provenance: bool,
+pub(crate) struct ExtractedB3Doc {
+    pub(crate) abs_path: String,
+    pub(crate) content_blake3: String,
+    pub(crate) filename: String,
+    pub(crate) folder_path: String,
+    pub(crate) geo_provenance: String,
+    pub(crate) header: String,
+    pub(crate) body: String,
+    pub(crate) badge: String,
+    pub(crate) was_fast_doc: bool,
+    pub(crate) was_ocr_pdf: bool,
+    pub(crate) was_dual_doc_photo: bool,
+    pub(crate) was_visual_photo: bool,
+    pub(crate) was_geocoded: bool,
+    pub(crate) had_provenance: bool,
 }
 
-enum FileProcessOutcome {
+pub(crate) enum FileProcessOutcome {
     Indexed(Box<ExtractedB3Doc>),
     BlockedSecret,
     SkippedCloudStub,
@@ -291,9 +291,6 @@ impl B3FulltextIndex {
         let canonical_root = std::fs::canonicalize(corpus_root)
             .with_context(|| format!("Failed to canonicalize {}", corpus_root.display()))?;
 
-        let geocoder = OfflineGeoResolver::load_from_workspace(workspace_root)?;
-        let ocr_engine = default_ocr_engine();
-        let prov_reader = default_provenance_reader();
 
         let (index_dir, temp_guard) = match persist_dir {
             Some(dir) => {
@@ -368,76 +365,7 @@ impl B3FulltextIndex {
 
         let t0 = Instant::now();
 
-        // 1. Collect candidate files (pruning excluded & secret dirs immediately)
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        let mut blocked_secrets = 0usize;
-        let mut stack = vec![canonical_root.clone()];
-
-        while let Some(dir) = stack.pop() {
-            let Ok(rd) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            let mut children: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
-            children.sort();
-            for path in children {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                if matches!(name.as_str(), ".DS_Store" | "Thumbs.db") {
-                    continue;
-                }
-                let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                if meta.file_type().is_symlink() {
-                    continue;
-                }
-                if meta.is_dir() {
-                    if should_prune_directory(&path) {
-                        continue;
-                    }
-                    if classify_secret_path(&path).is_some() {
-                        blocked_secrets += 1;
-                        continue;
-                    }
-                    stack.push(path);
-                } else if meta.is_file() {
-                    if is_excluded_binary_artifact(&path) {
-                        continue;
-                    }
-                    if classify_secret_path(&path).is_some() {
-                        blocked_secrets += 1;
-                        continue;
-                    }
-                    candidates.push(path);
-                }
-            }
-        }
-
-        // 2. Bounded background-QoS thread pool (throttled on battery power per AGENTS.md Rule 6)
-        let worker_threads = if is_on_battery_power() { 2 } else { 4 };
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(worker_threads)
-            .start_handler(|_| {
-                let _ = enter_background_indexing_mode();
-            })
-            .build()?;
-
-        let outcomes: Vec<FileProcessOutcome> = pool.install(|| {
-            candidates
-                .par_iter()
-                .map(|path| {
-                    process_single_file_for_b3(
-                        path,
-                        &canonical_root,
-                        &geocoder,
-                        ocr_engine.as_ref(),
-                        prov_reader.as_ref(),
-                    )
-                })
-                .collect()
-        });
+        let (outcomes, mut blocked_secrets) = extract_corpus_docs(&canonical_root, workspace_root)?;
 
         // 3. Commit non-secret documents to Tantivy
         let mut writer = index.writer(48 * 1024 * 1024)?;
@@ -610,6 +538,90 @@ impl B3FulltextIndex {
         }
         Ok(hits)
     }
+}
+
+/// Walks `canonical_root` (pruning + path secret guard) and runs the shared B3 extraction
+/// (fast-path parse, OCR escalation, EXIF-geo, provenance, content secret guard) on a throttled
+/// background pool. Shared by `B3` (BM25F) and the dense `S1`–`S3` stages so all stages see
+/// byte-identical text. Returns the outcomes plus the number of path-blocked secrets.
+pub(crate) fn extract_corpus_docs(
+    canonical_root: &Path,
+    workspace_root: &Path,
+) -> Result<(Vec<FileProcessOutcome>, usize)> {
+    let geocoder = OfflineGeoResolver::load_from_workspace(workspace_root)?;
+    let ocr_engine = default_ocr_engine();
+    let prov_reader = default_provenance_reader();
+    // 1. Collect candidate files (pruning excluded & secret dirs immediately)
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut blocked_secrets = 0usize;
+    let mut stack = vec![canonical_root.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+        children.sort();
+        for path in children {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if matches!(name.as_str(), ".DS_Store" | "Thumbs.db") {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if should_prune_directory(&path) {
+                    continue;
+                }
+                if classify_secret_path(&path).is_some() {
+                    blocked_secrets += 1;
+                    continue;
+                }
+                stack.push(path);
+            } else if meta.is_file() {
+                if is_excluded_binary_artifact(&path) {
+                    continue;
+                }
+                if classify_secret_path(&path).is_some() {
+                    blocked_secrets += 1;
+                    continue;
+                }
+                candidates.push(path);
+            }
+        }
+    }
+
+    // 2. Bounded background-QoS thread pool (throttled on battery power per AGENTS.md Rule 6)
+    let worker_threads = if is_on_battery_power() { 2 } else { 4 };
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(worker_threads)
+        .start_handler(|_| {
+            let _ = enter_background_indexing_mode();
+        })
+        .build()?;
+
+    let outcomes: Vec<FileProcessOutcome> = pool.install(|| {
+        candidates
+            .par_iter()
+            .map(|path| {
+                process_single_file_for_b3(
+                    path,
+                    canonical_root,
+                    &geocoder,
+                    ocr_engine.as_ref(),
+                    prov_reader.as_ref(),
+                )
+            })
+            .collect()
+    });
+    Ok((outcomes, blocked_secrets))
 }
 
 fn process_single_file_for_b3(

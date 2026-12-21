@@ -1,4 +1,4 @@
-.PHONY: build setup verify test verify-sandbox corpus-public eval-public
+.PHONY: build setup verify test verify-sandbox corpus-public eval-public eval-dense
 
 build:
 	cargo build --release -p indexer-cli
@@ -69,3 +69,15 @@ eval-public: build
 		--queries eval/public/queries.jsonl \
 		--out-md eval/public/reports/spotlight_spotcheck_dev.md
 
+
+# FEL-200: S1–S3 dense text ablation (needs `make setup` for bge-m3 + Qwen3-Embedding GGUFs)
+DENSE_STAGES := s1 s2-1024 s2-512 s3-doc-vector s3-split-context
+eval-dense: build
+	@test -d eval/public/corpus || uv run --project eval --python 3.12 python eval/make_messy_corpus.py --target-files 3000
+	for s in $(DENSE_STAGES); do \
+		./target/release/indexer-pur eval --queries eval/public/queries.jsonl --corpus eval/public/corpus \
+			--stage $$s --split dev --out-md eval/public/reports/dev_$$s.md --out-json eval/public/reports/dev_$$s.json || exit 1; \
+	done
+	uv run --project eval --python 3.12 python eval/compare_reports.py \
+		eval/public/reports/dev_b3.json $(foreach s,$(DENSE_STAGES),eval/public/reports/dev_$(s).json) \
+		--out-md eval/public/reports/dev_dense_ablation_table.md

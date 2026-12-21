@@ -17,7 +17,9 @@ use indexer_eval::{
     EvalRunConfig, FilenameProbeSystem, NullSearchSystem, OracleSearchSystem, RankedFileHit,
     SearchSystem, SplitSelection, SystemCostSummary,
 };
-use indexer_ingest::{run_ingestion_pipeline, B3FulltextIndex, IngestionConfig};
+use indexer_ingest::{
+    run_ingestion_pipeline, B3FulltextIndex, DenseStageConfig, DenseTextIndex, IngestionConfig,
+};
 use indexer_ipc::{send_request, serve_local_ipc, DaemonStatus, IpcRequest, IpcResponse};
 use indexer_os::{
     current_memory_footprint_bytes, default_fs_watcher, default_keystore, default_ocr_engine,
@@ -94,7 +96,7 @@ enum Commands {
         /// Root directory of the evaluated file/photo corpus.
         #[arg(long)]
         corpus: PathBuf,
-        /// Retrieval stage to evaluate (`b0`, `b1`, `b2`, `oracle`, `null`, `filename-probe`).
+        /// Retrieval stage to evaluate (`b0`–`b3`, `s1`, `s2-1024`, `s2-512`, `s3-doc-vector`, `s3-split-context`, `oracle`, `null`, `filename-probe`).
         #[arg(long, value_enum, default_value_t = EvalStageArg::B2)]
         stage: EvalStageArg,
         /// Dataset split to evaluate (`dev` by default; `test` is frozen per AGENTS.md Rule 4).
@@ -139,6 +141,13 @@ enum EvalStageArg {
     B1,
     B2,
     B3,
+    S1,
+    #[value(name = "s2-1024")]
+    S2Dim1024,
+    #[value(name = "s2-512")]
+    S2Dim512,
+    S3DocVector,
+    S3SplitContext,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -674,6 +683,13 @@ fn run_eval_cmd(
             &paths.root_dir,
             None,
         )?)),
+        EvalStageArg::S1 => dense_stage(corpus_dir, paths, DenseStageConfig::S1_BGE_M3)?,
+        EvalStageArg::S2Dim1024 => dense_stage(corpus_dir, paths, DenseStageConfig::S2_QWEN3_1024)?,
+        EvalStageArg::S2Dim512 => dense_stage(corpus_dir, paths, DenseStageConfig::S2_QWEN3_512)?,
+        EvalStageArg::S3DocVector => dense_stage(corpus_dir, paths, DenseStageConfig::S3_DOC_VECTOR)?,
+        EvalStageArg::S3SplitContext => {
+            dense_stage(corpus_dir, paths, DenseStageConfig::S3_SPLIT_CONTEXT)?
+        }
     };
 
     let report = run_evaluation(system_box.as_ref(), &queries, &corpus, &cfg)?;
@@ -763,6 +779,47 @@ impl SearchSystem for B3BaselineAdapter {
             corpus_files: m.indexed_files,
             docs_per_min: Some(m.docs_per_min),
             photos_per_min: m.photos_per_min,
+        })
+    }
+}
+
+fn dense_stage(
+    corpus_dir: &std::path::Path,
+    paths: &RuntimePaths,
+    cfg: DenseStageConfig,
+) -> Result<Box<dyn SearchSystem>> {
+    Ok(Box::new(DenseAdapter(DenseTextIndex::build_for_corpus(
+        corpus_dir,
+        &paths.root_dir,
+        cfg,
+    )?)))
+}
+
+struct DenseAdapter(DenseTextIndex);
+
+impl SearchSystem for DenseAdapter {
+    fn stage_id(&self) -> &str {
+        self.0.stage_id()
+    }
+
+    fn search(&self, query: &EvalQuery, top_k: usize) -> Result<Vec<RankedFileHit>> {
+        let hits = self.0.search(&query.query, top_k)?;
+        Ok(hits
+            .into_iter()
+            .map(|h| RankedFileHit::ContentBlake3(h.content_blake3))
+            .collect())
+    }
+
+    fn system_cost_override(&self) -> Option<SystemCostSummary> {
+        let m = self.0.build_metrics();
+        Some(SystemCostSummary {
+            phys_footprint_mib: None,
+            peak_index_ram_mib: m.peak_ram_mib,
+            index_disk_mib: Some(m.index_disk_bytes as f64 / (1024.0 * 1024.0)),
+            kb_per_file: Some(m.kb_per_file),
+            corpus_files: m.embedded_docs,
+            docs_per_min: Some(m.docs_per_min),
+            photos_per_min: None,
         })
     }
 }

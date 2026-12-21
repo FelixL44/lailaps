@@ -1,0 +1,157 @@
+{
+  "stage_id": "S3-qwen3-split-context",
+  "dataset_name": "public",
+  "split_evaluated": "dev",
+  "timestamp_unix": 1797849501,
+  "overall": {
+    "query_count": 30,
+    "recall_at_1": 0.5,
+    "recall_at_5": 0.5666666666666667,
+    "recall_at_20": 0.5666666666666667,
+    "lenient_recall_at_5": 0.5666666666666667,
+    "mrr_at_10": 0.5277777777777778,
+    "ndcg_at_5": 0.5376976584523819,
+    "ndcg_at_10": 0.5376976584523819
+  },
+  "by_primary_slice": {
+    "cross_lingual": {
+      "query_count": 5,
+      "recall_at_1": 1.0,
+      "recall_at_5": 1.0,
+      "recall_at_20": 1.0,
+      "lenient_recall_at_5": 1.0,
+      "mrr_at_10": 1.0,
+      "ndcg_at_5": 1.0,
+      "ndcg_at_10": 1.0
+    },
+    "exact_nav": {
+      "query_count": 5,
+      "recall_at_1": 0.4,
+      "recall_at_5": 0.6,
+      "recall_at_20": 0.6,
+      "lenient_recall_at_5": 0.6,
+      "mrr_at_10": 0.5,
+      "ndcg_at_5": 0.5261859507142914,
+      "ndcg_at_10": 0.5261859507142914
+    },
+    "opaque_name": {
+      "query_count": 5,
+      "recall_at_1": 0.6,
+      "recall_at_5": 0.6,
+      "recall_at_20": 0.6,
+      "lenient_recall_at_5": 0.6,
+      "mrr_at_10": 0.6,
+      "ndcg_at_5": 0.6,
+      "ndcg_at_10": 0.6
+    },
+    "photos_visual": {
+      "query_count": 5,
+      "recall_at_1": 0.0,
+      "recall_at_5": 0.0,
+      "recall_at_20": 0.0,
+      "lenient_recall_at_5": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_5": 0.0,
+      "ndcg_at_10": 0.0
+    },
+    "scans_and_doc_photos": {
+      "query_count": 5,
+      "recall_at_1": 0.6,
+      "recall_at_5": 0.8,
+      "recall_at_20": 0.8,
+      "lenient_recall_at_5": 0.8,
+      "mrr_at_10": 0.6666666666666667,
+      "ndcg_at_5": 0.7,
+      "ndcg_at_10": 0.7
+    },
+    "temporal_and_geo": {
+      "query_count": 5,
+      "recall_at_1": 0.4,
+      "recall_at_5": 0.4,
+      "recall_at_20": 0.4,
+      "lenient_recall_at_5": 0.4,
+      "mrr_at_10": 0.4,
+      "ndcg_at_5": 0.4,
+      "ndcg_at_10": 0.4
+    }
+  },
+  "by_multi_slice": {
+    "cross_lingual": {
+      "query_count": 5,
+      "recall_at_1": 1.0,
+      "recall_at_5": 1.0,
+      "recall_at_20": 1.0,
+      "lenient_recall_at_5": 1.0,
+      "mrr_at_10": 1.0,
+      "ndcg_at_5": 1.0,
+      "ndcg_at_10": 1.0
+    },
+    "exact_nav": {
+      "query_count": 5,
+      "recall_at_1": 0.4,
+      "recall_at_5": 0.6,
+      "recall_at_20": 0.6,
+      "lenient_recall_at_5": 0.6,
+      "mrr_at_10": 0.5,
+      "ndcg_at_5": 0.5261859507142914,
+      "ndcg_at_10": 0.5261859507142914
+    },
+    "opaque_name": {
+      "query_count": 18,
+      "recall_at_1": 0.3333333333333333,
+      "recall_at_5": 0.3888888888888889,
+      "recall_at_20": 0.3888888888888889,
+      "lenient_recall_at_5": 0.3888888888888889,
+      "mrr_at_10": 0.35185185185185186,
+      "ndcg_at_5": 0.3611111111111111,
+      "ndcg_at_10": 0.3611111111111111
+    },
+    "photos_visual": {
+      "query_count": 8,
+      "recall_at_1": 0.0,
+      "recall_at_5": 0.0,
+      "recall_at_20": 0.0,
+      "lenient_recall_at_5": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_5": 0.0,
+      "ndcg_at_10": 0.0
+    },
+    "scans_and_doc_photos": {
+      "query_count": 5,
+      "recall_at_1": 0.6,
+      "recall_at_5": 0.8,
+      "recall_at_20": 0.8,
+      "lenient_recall_at_5": 0.8,
+      "mrr_at_10": 0.6666666666666667,
+      "ndcg_at_5": 0.7,
+      "ndcg_at_10": 0.7
+    },
+    "temporal_and_geo": {
+      "query_count": 5,
+      "recall_at_1": 0.4,
+      "recall_at_5": 0.4,
+      "recall_at_20": 0.4,
+      "lenient_recall_at_5": 0.4,
+      "mrr_at_10": 0.4,
+      "ndcg_at_5": 0.4,
+      "ndcg_at_10": 0.4
+    }
+  },
+  "latency": {
+    "query_count": 30,
+    "cold_wake_ms": 28.749750000000002,
+    "warm_p50_ms": 26.712375,
+    "warm_p95_ms": 29.450375,
+    "warm_p99_ms": 29.842792,
+    "warm_mean_ms": 26.9001495862069
+  },
+  "system_cost": {
+    "phys_footprint_mib": 524.5956726074219,
+    "peak_index_ram_mib": 524.5487976074219,
+    "index_disk_mib": 4.521892547607422,
+    "kb_per_file": 2.1447049415238535,
+    "corpus_files": 3000,
+    "docs_per_min": 1059.0389962898694,
+    "photos_per_min": null
+  }
+}
