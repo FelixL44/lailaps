@@ -80,3 +80,84 @@ jobs:
       - name: Tests (indexer-os, indexer-core, indexer-ipc)
         if: ${{ !cancelled() }} # one 20-minute run should report check and test failures together
         run: cargo test --release --locked --target "$TARGET" -p indexer-os -p indexer-core -p indexer-ipc
+
+      # ---- Installer (FEL-231/FEL-203): indexer-pur.exe + DLLs next to the Tauri app, NSIS per-user ----
+      - name: List DLL imports of indexer-pur.exe
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          & $dumpbin.FullName /nologo /dependents target\$env:TARGET\release\indexer-pur.exe
+
+      - name: Stage indexer-pur.exe and DLLs for the bundle
+        shell: pwsh
+        run: |
+          $wb = "crates\indexer-app\win-bundle"
+          New-Item -ItemType Directory -Force "$wb\dlls" | Out-Null
+          Copy-Item target\$env:TARGET\release\indexer-pur.exe "$wb\indexer-pur-$env:TARGET.exe"
+          # ort-sys always links DirectML on Windows; ship the version ONNX Runtime 1.31 builds against.
+          $nupkg = "$env:RUNNER_TEMP\directml.nupkg"
+          Invoke-WebRequest https://api.nuget.org/v3-flatcontainer/microsoft.ai.directml/1.15.4/microsoft.ai.directml.1.15.4.nupkg -OutFile $nupkg
+          $sha = (Get-FileHash $nupkg -Algorithm SHA256).Hash.ToLower()
+          if ($sha -ne "4e7cb7ddce8cf837a7a75dc029209b520ca0101470fcdf275c1f49736a3615b9") { throw "DirectML nupkg hash mismatch: $sha" }
+          Expand-Archive $nupkg "$env:RUNNER_TEMP\directml"
+          Copy-Item "$env:RUNNER_TEMP\directml\bin\x64-win\DirectML.dll" "$wb\dlls\"
+          # VC++ runtime, app-local (allowed by the VS redist license), for the C++ parts of indexer-pur.exe.
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT" -Directory | Sort-Object FullName | Select-Object -Last 1
+          Copy-Item "$($crt.FullName)\*.dll" "$wb\dlls\"
+          Get-ChildItem $wb -Recurse | ForEach-Object { "{0,12:N0}  {1}" -f $_.Length, $_.FullName }
+
+      - name: Build NSIS installer
+        shell: pwsh
+        working-directory: crates/indexer-app
+        run: |
+          cargo install tauri-cli --version 2.13.1 --locked
+          if ($LASTEXITCODE -ne 0) { throw "tauri-cli install failed" }
+          cargo tauri build --target $env:TARGET --bundles nsis -- --locked
+          if ($LASTEXITCODE -ne 0) { throw "tauri build failed" }
+
+      - name: List DLL imports of the app
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          & $dumpbin.FullName /nologo /dependents target\$env:TARGET\release\indexer-pur-app.exe
+
+      - name: Silent per-user install, start, uninstall
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem target\$env:TARGET\release\bundle\nsis\*-setup.exe | Select-Object -First 1
+          "{0:N1} MB  {1}" -f ($setup.Length / 1MB), $setup.Name
+          Start-Process $setup.FullName -ArgumentList '/S' -Wait
+          $dir = "$env:LOCALAPPDATA\Indexer Pur"
+          foreach ($f in 'indexer-pur-app.exe', 'indexer-pur.exe', 'DirectML.dll', 'vcruntime140.dll', 'msvcp140.dll', 'geonames\cities15000_enriched.tsv.gz') {
+            if (-not (Test-Path "$dir\$f")) { throw "missing after install: $f" }
+          }
+          # Runs from the install dir. The runner also has these DLLs in System32, so only the file
+          # checks above prove they ship; a clean PC is the real test (checklist).
+          & "$dir\indexer-pur.exe" verify --help
+          if ($LASTEXITCODE -ne 0) { throw "installed indexer-pur.exe failed ($LASTEXITCODE)" }
+          # The app itself must open and stay open. Without models it only shows its download question
+          # and waits, so nothing is fetched here.
+          $app = Start-Process "$dir\indexer-pur-app.exe" -PassThru
+          Start-Sleep 20
+          $app.Refresh()
+          if ($app.HasExited) { throw "app exited on its own ($($app.ExitCode))" }
+          "app is running, window title: '$($app.MainWindowTitle)'"
+          Stop-Process -Id $app.Id -Force
+          $app.WaitForExit()
+          Start-Process "$dir\uninstall.exe" -ArgumentList '/S' -Wait
+          for ($i = 0; $i -lt 30 -and (Test-Path "$dir\indexer-pur-app.exe"); $i++) { Start-Sleep 1 }
+          if (Test-Path "$dir\indexer-pur-app.exe") { throw "uninstall left the app behind" }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: indexer-pur-windows-x64-setup
+          path: target/${{ env.TARGET }}/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Tests (indexer-app)
+        if: ${{ !cancelled() }} # last, so a test failure does not hide the installer result
+        run: cargo test --release --locked --target "$TARGET" -p indexer-app

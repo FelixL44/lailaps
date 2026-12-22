@@ -24,5 +24,11 @@
 7. **Git-Workflow (niemals selbst committen oder pushen):**
    - Niemals eigenständig `git commit` oder `git push` ausführen.
    - Immer wenn eine Aufgabe / ein Ticket abgeschlossen ist, am Ende der Antwort die fertigen Terminal-Commands zum Selbstausführen (`git add ...`, `git commit -m "..."`, `git push`) angeben.
+8. **Linear als gemeinsames Status-Board (mehrere Agenten parallel):**
+   - Vor Arbeitsbeginn das Ticket in Linear lesen: Steht dort schon ein anderer Agent als aktiv, nicht dieselben Dateien bearbeiten, sondern abstimmen oder ein anderes Ticket nehmen.
+   - Sobald du an einem Ticket arbeitest: Ticket auf „In Progress“ setzen und einen Kommentar schreiben mit Agent/Modell, Branch bzw. Worktree und den Crates/Dateien, die du anfasst.
+   - Bei Fund außerhalb deines Bereichs (z. B. Fehler in einer Crate, die ein anderer Agent bearbeitet): als Kommentar am betroffenen Ticket festhalten (Datei, Zeile, Fehlermeldung, Vorschlag), nicht selbst ändern.
+   - Beim Abschluss oder Abbruch: kurzen Stand kommentieren (was fertig ist, was offen ist) und den Status entsprechend anpassen.
+   - Keine privaten Daten in Linear: keine echten Dateinamen, Pfade, Queries oder Trefferlisten aus `eval/personal/` (Regel 3).
 
 Alle Details zu Architektur, Baselines, Ablationsstufen und Meilensteinen stehen in [PLAN.md](./PLAN.md).

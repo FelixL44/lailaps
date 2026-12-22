@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "externalBin": ["win-bundle/indexer-pur"],
+    "resources": {
+      "win-bundle/dlls/*": "./",
+      "../../assets/geonames/cities15000_enriched.tsv.gz": "geonames/cities15000_enriched.tsv.gz"
+    }
+  }
+}

@@ -8,6 +8,7 @@ members = [
     "crates/indexer-eval",
     "crates/indexer-ipc",
     "crates/indexer-cli",
+    "crates/indexer-app",
 ]
 
 [workspace.package]
