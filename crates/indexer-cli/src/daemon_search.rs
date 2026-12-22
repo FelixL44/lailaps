@@ -39,6 +39,8 @@ pub enum Job {
     Search(SearchJob),
     /// IPC `list_folders` for the `/` picker.
     Folders { prefix: String, limit: usize, reply: oneshot::Sender<IpcResponse> },
+    /// The index on disk is newer than the loaded one.
+    Reload,
 }
 
 /// Starts the search thread. The index owns llama.cpp/ONNX sessions, so it stays on this one
@@ -50,7 +52,7 @@ pub fn spawn_search_worker(index_dir: PathBuf, workspace_root: PathBuf, key: Ind
     let thumbs = Thumbs::spawn(index_dir.join("thumbs"), Arc::clone(&key));
     std::thread::spawn(move || {
         let t = Instant::now();
-        let loaded = open_warm(&index_dir, &workspace_root, &key);
+        let mut loaded = open_warm(&index_dir, &workspace_root, &key);
         match &loaded {
             Ok((_, rerank)) => tracing::info!(rerank, "search index warm in {} ms", t.elapsed().as_millis()),
             Err(e) => tracing::warn!("search unavailable: {e:#}"),
@@ -62,13 +64,25 @@ pub fn spawn_search_worker(index_dir: PathBuf, workspace_root: PathBuf, key: Ind
                 .iter()
                 .filter_map(|j| match j {
                     Job::Search(s) => Some(s.request_id),
-                    Job::Folders { .. } => None,
+                    Job::Folders { .. } | Job::Reload => None,
                 })
                 .max()
                 .unwrap_or(0);
             for job in batch {
                 let job = match job {
                     Job::Search(s) => s,
+                    Job::Reload => {
+                        let t = Instant::now();
+                        match &mut loaded {
+                            Ok((idx, _)) => match idx.reload(&index_dir, &key) {
+                                Ok(()) => tracing::info!("index reloaded in {} ms", t.elapsed().as_millis()),
+                                Err(e) => tracing::warn!("keeping the loaded index: {e:#}"),
+                            },
+                            // No index at start: the first build has just finished.
+                            Err(_) => loaded = open_warm(&index_dir, &workspace_root, &key),
+                        }
+                        continue;
+                    }
                     Job::Folders { prefix, limit, reply } => {
                         let resp = match &loaded {
                             Ok((idx, _)) => IpcResponse::Folders {

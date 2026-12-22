@@ -17,6 +17,7 @@
 //! - `S6-routed-kN`   `S6-rerank-kN` behind a confidence router: if the first-stage top-1 leads
 //!                    by ≥ τ logits, the reranker is skipped (τ fitted on `dev`)
 
+use std::cell::OnceCell;
 use std::collections::{hash_map, BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -31,8 +32,12 @@ use indexer_search::{ascii_fold_lowercase, clean_query_tokens, EmbeddingModelKin
 use serde::{Deserialize, Serialize};
 use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 
-use crate::bm25f_fulltext::{extract_corpus_docs, B3FulltextIndex, ExtractedB3Doc, FileProcessOutcome};
-use crate::dense_text::{scope_keys, search_in_scope, usearch_bytes, DenseStageConfig, DenseTextIndex};
+use crate::bm25f_fulltext::{
+    extract_corpus_docs, B3FulltextIndex, ExtractedB3Doc, Extraction, FileProcessOutcome, KnownFile, EXTRACTION_VERSION,
+};
+use crate::dense_text::{
+    get_or_load, scope_keys, search_in_scope, usearch_bytes, DenseStageConfig, DenseTextIndex, KnownVectors,
+};
 
 const CHANNEL_DEPTH: usize = 50;
 /// Nearest photos looked at before text photos are set aside. shortcut: beyond ~3000 screenshots
@@ -223,7 +228,9 @@ pub struct HybridIndex {
     mode: HybridMode,
     b3: B3FulltextIndex,
     dense: DenseTextIndex,
-    siglip: SiglipEncoder,
+    workspace_root: PathBuf,
+    /// Loaded on first use, like the text embedder.
+    siglip: OnceCell<SiglipEncoder>,
     reranker: Option<TextEmbedder>,
     photo_index: Index,
     photo_keys: Vec<String>,
@@ -250,17 +257,71 @@ impl HybridIndex {
         mode: HybridMode,
         persist: Option<(&Path, &IndexKey)>,
     ) -> Result<Self> {
+        Ok(Self::build(roots, workspace_root, mode, persist, None)?.expect("a full build always yields an index"))
+    }
+
+    /// Like [`Self::build_for_roots`] into `new_dir`, but takes text and vectors of unchanged files
+    /// from the index in `old_dir` (FEL-240). `None`: nothing changed, `new_dir` was not written.
+    /// An old index that cannot be reused (missing, other key or version) means a full build.
+    pub fn update(
+        old_dir: &Path,
+        roots: &[PathBuf],
+        workspace_root: &Path,
+        mode: HybridMode,
+        (new_dir, key): (&Path, &IndexKey),
+    ) -> Result<Option<Self>> {
+        let known = Known::load(old_dir, workspace_root, mode, key)
+            .inspect_err(|e| tracing::info!("full build, nothing to reuse: {e:#}"))
+            .ok();
+        Self::build(roots, workspace_root, mode, Some((new_dir, key)), known)
+    }
+
+    fn build(
+        roots: &[PathBuf],
+        workspace_root: &Path,
+        mode: HybridMode,
+        persist: Option<(&Path, &IndexKey)>,
+        known: Option<Known>,
+    ) -> Result<Option<Self>> {
         let t0 = Instant::now();
-        let mut outcomes = Vec::new();
-        let mut blocked = 0;
+        let no_files = HashMap::new();
+        let known_files = known.as_ref().map_or(&no_files, |k| &k.files);
+        let mut x = Extraction::default();
         let mut canonical_roots = Vec::new();
         for root in roots {
             let canonical_root = std::fs::canonicalize(root)
                 .with_context(|| format!("Failed to canonicalize {}", root.display()))?;
-            let (o, b) = extract_corpus_docs(&canonical_root, workspace_root)?;
-            outcomes.extend(o);
-            blocked += b;
+            let one = extract_corpus_docs(&canonical_root, workspace_root, known_files)?;
+            x.outcomes.extend(one.outcomes);
+            x.stamps.extend(one.stamps);
+            x.blocked += one.blocked;
+            x.reused += one.reused;
             canonical_roots.push(canonical_root);
+        }
+        let Extraction { outcomes, stamps, blocked, reused } = x;
+        // Files without an entry (ignored, cloud-only) are looked at every time and do not count.
+        let readable = outcomes
+            .iter()
+            .filter(|o| matches!(o, FileProcessOutcome::Indexed(_) | FileProcessOutcome::BlockedSecret))
+            .count();
+        tracing::info!(files = readable, unchanged = reused, "files read");
+        if known.as_ref().is_some_and(|k| k.roots == canonical_roots && reused == readable && reused == k.files.len()) {
+            return Ok(None);
+        }
+        if let Some((dir, key)) = persist {
+            let files: HashMap<&String, KnownFile> = stamps
+                .iter()
+                .zip(&outcomes)
+                .filter_map(|((path, mtime_ns, size), o)| {
+                    let doc = match o {
+                        FileProcessOutcome::Indexed(d) => Some(d.clone()),
+                        FileProcessOutcome::BlockedSecret => None,
+                        _ => return None,
+                    };
+                    Some((path, KnownFile { mtime_ns: *mtime_ns, size: *size, doc }))
+                })
+                .collect();
+            key.write_file(&dir.join(FILES_FILE), &serde_json::to_vec(&(EXTRACTION_VERSION, files))?)?;
         }
 
         let mut meta = HashMap::new();
@@ -298,13 +359,13 @@ impl HybridIndex {
         let indexed_files = meta.len();
 
         let dense_cfg = mode.dense_config();
-        let embedder = TextEmbedder::load(workspace_root, dense_cfg.model, dense_cfg.dims)?;
-        let dense = DenseTextIndex::build_from_outcomes(&outcomes, embedder, dense_cfg, Instant::now())?;
+        let known_text = known.as_ref().map(|k| &k.text);
+        let dense = DenseTextIndex::build_from_outcomes(&outcomes, workspace_root, dense_cfg, known_text, Instant::now())?;
         let b3_file = persist.map(|(d, k)| (d.join(B3_FILE), k));
         let b3_persist = b3_file.as_ref().map(|(f, k)| (f.as_path(), *k));
         let b3 = B3FulltextIndex::build_from_outcomes(outcomes, blocked, b3_persist, Instant::now())?;
 
-        let mut siglip = SiglipEncoder::load(workspace_root, true)?;
+        let mut siglip = OnceCell::new();
         let photo_index = Index::new(&IndexOptions {
             dimensions: indexer_search::SIGLIP_DIMS,
             metric: MetricKind::Cos,
@@ -323,7 +384,18 @@ impl HybridIndex {
             if !seen.insert(b3hash.clone()) {
                 continue;
             }
-            match siglip.embed_image(Path::new(&path)) {
+            if let Some(k) = &known {
+                if let Some(v) = k.photos.get(&b3hash) {
+                    photo_index.add(photo_keys.len() as u64, &v[0])?;
+                    photo_keys.push(b3hash);
+                    continue;
+                }
+                if k.undecodable.contains(&b3hash) {
+                    continue;
+                }
+            }
+            let encoder = get_or_load(&siglip, || SiglipEncoder::load(workspace_root, true))?;
+            match encoder.embed_image(Path::new(&path)) {
                 Ok(v) => {
                     photo_index.add(photo_keys.len() as u64, &v)?;
                     photo_keys.push(b3hash);
@@ -333,7 +405,9 @@ impl HybridIndex {
             }
         }
         let photo_embed_secs = tp.elapsed().as_secs_f64().max(1e-6);
-        siglip.drop_vision();
+        if let Some(s) = siglip.get_mut() {
+            s.drop_vision();
+        }
 
         let disk = b3.build_metrics().index_disk_bytes
             + dense.build_metrics().index_disk_bytes
@@ -359,10 +433,11 @@ impl HybridIndex {
             key.write_file(&dir.join(ROOTS_FILE), &serde_json::to_vec(&canonical_roots)?)?;
         }
 
-        Ok(Self {
+        Ok(Some(Self {
             mode,
             b3,
             dense,
+            workspace_root: workspace_root.to_path_buf(),
             siglip,
             reranker: load_reranker(mode, workspace_root)?,
             photo_index,
@@ -373,12 +448,43 @@ impl HybridIndex {
             calibration: None,
             today: today_ym(),
             metrics,
-        })
+        }))
     }
 
     /// Opens an index written by `build_for_roots(.., Some((dir, key)))` with the public-dev
     /// calibration. Everything is decrypted into RAM; nothing plaintext is written.
     pub fn open(dir: &Path, workspace_root: &Path, key: &IndexKey) -> Result<Self> {
+        let idx = Self::read(dir, workspace_root, key)?;
+        idx.dense.embedder()?;
+        idx.siglip()?;
+        Ok(idx)
+    }
+
+    /// Replaces the data with a newer index in `dir` and keeps the loaded models, so the daemon
+    /// picks up an update without its warm-up. On an error the old data stays in use.
+    pub fn reload(&mut self, dir: &Path, key: &IndexKey) -> Result<()> {
+        let mut new = Self::read(dir, &self.workspace_root, key)?;
+        anyhow::ensure!(new.dense.stage_id() == self.dense.stage_id(), "index was built with another text model");
+        new.dense.adopt_embedder(&mut self.dense);
+        new.siglip = std::mem::take(&mut self.siglip);
+        new.reranker = self.reranker.take();
+        if new.reranker.is_some() {
+            new.mode = self.mode;
+        }
+        *self = new;
+        Ok(())
+    }
+
+    /// The folders an index was built over.
+    pub fn read_roots(dir: &Path, key: &IndexKey) -> Result<Vec<PathBuf>> {
+        Ok(serde_json::from_slice(&key.read_file(&dir.join(ROOTS_FILE))?)?)
+    }
+
+    fn siglip(&self) -> Result<&SiglipEncoder> {
+        get_or_load(&self.siglip, || SiglipEncoder::load(&self.workspace_root, false))
+    }
+
+    fn read(dir: &Path, workspace_root: &Path, key: &IndexKey) -> Result<Self> {
         // A pre-FEL-226 index (plaintext `b3/` folder) is useless without a rebuild and leaks paths
         // and text, so it goes now rather than at the next `build`.
         if dir.join("b3").is_dir() {
@@ -394,7 +500,6 @@ impl HybridIndex {
             serde_json::from_slice(&key.read_file(&dir.join("hybrid.json"))?)?;
         let b3 = B3FulltextIndex::open(&dir.join(B3_FILE), key)?;
         let dense = DenseTextIndex::open(dir, workspace_root, mode.dense_config(), key)?;
-        let siglip = SiglipEncoder::load(workspace_root, false)?;
         let photo_index = Index::new(&IndexOptions {
             dimensions: indexer_search::SIGLIP_DIMS,
             metric: MetricKind::Cos,
@@ -404,12 +509,13 @@ impl HybridIndex {
         if !photo_keys.is_empty() {
             photo_index.load_from_buffer(&key.read_file(&dir.join("photos.usearch"))?)?;
         }
-        let roots: Vec<PathBuf> = serde_json::from_slice(&key.read_file(&dir.join(ROOTS_FILE))?)?;
+        let roots = Self::read_roots(dir, key)?;
         Ok(Self {
             mode,
             b3,
             dense,
-            siglip,
+            workspace_root: workspace_root.to_path_buf(),
+            siglip: OnceCell::new(),
             reranker: load_reranker(mode, workspace_root)?,
             photo_index,
             photo_key_of: key_map(&photo_keys),
@@ -526,7 +632,7 @@ impl HybridIndex {
         let small = allowed
             .and_then(|a| scope_keys(a.iter().filter_map(|h| self.photo_key_of.get(h)).map(|&k| k..k + 1)));
         if !self.photo_keys.is_empty() && !small.as_ref().is_some_and(Vec::is_empty) {
-            let q = self.siglip.embed_text(query)?;
+            let q = self.siglip()?.embed_text(query)?;
             let in_scope = |key: u64| allowed.is_none_or(|a| a.contains(&self.photo_keys[key as usize]));
             let sims = if small.is_some() {
                 search_in_scope(&self.photo_index, &q, PHOTO_SCAN, small.as_deref(), in_scope)?
@@ -769,6 +875,42 @@ impl HybridIndex {
 }
 
 const ROOTS_FILE: &str = "roots.json";
+/// Text and stamps of every file, for the next update. Only read by an update, never by a search.
+const FILES_FILE: &str = "files.json";
+
+/// What an update can take from the previous index.
+struct Known {
+    files: HashMap<String, KnownFile>,
+    roots: Vec<PathBuf>,
+    text: KnownVectors,
+    photos: KnownVectors,
+    /// Photos no decoder could read; not worth loading the image model again.
+    undecodable: HashSet<String>,
+}
+
+impl Known {
+    fn load(dir: &Path, workspace_root: &Path, mode: HybridMode, key: &IndexKey) -> Result<Self> {
+        let (version, files): (u32, HashMap<String, KnownFile>) =
+            serde_json::from_slice(&key.read_file(&dir.join(FILES_FILE))?)?;
+        anyhow::ensure!(version == EXTRACTION_VERSION, "index was built by another version");
+        let old = HybridIndex::read(dir, workspace_root, key)?;
+        anyhow::ensure!(old.mode.dense_config().stage_id == mode.dense_config().stage_id, "other text model");
+        let undecodable = files
+            .values()
+            .filter_map(|f| f.doc.as_ref())
+            .filter(|d| (d.was_visual_photo || d.was_dual_doc_photo) && !old.photo_key_of.contains_key(&d.content_blake3))
+            .map(|d| d.content_blake3.clone())
+            .collect();
+        let photo_keys = old.photo_key_of.into_iter().map(|(h, k)| (h, (k, 1))).collect();
+        Ok(Self {
+            files,
+            roots: HybridIndex::read_roots(dir, key)?,
+            text: old.dense.into_known_vectors(),
+            photos: KnownVectors::new(old.photo_index, photo_keys),
+            undecodable,
+        })
+    }
+}
 /// The B3 Tantivy index as one sealed bundle (see `B3FulltextIndex::open`).
 const B3_FILE: &str = "b3.tantivy";
 
@@ -1234,5 +1376,75 @@ mod tests {
     fn modality_gate_damps_photos_for_document_queries() {
         assert!(Channel::Photo.gate(QueryModality::Document) < Channel::Photo.gate(QueryModality::Photo));
         assert_eq!(Channel::Bm25.gate(QueryModality::Document), 1.0);
+    }
+
+    /// FEL-240: after files were added, changed, renamed and deleted, an update must rank exactly
+    /// like a full build, and it must really take unchanged files from the old index.
+    #[test]
+    fn update_equals_full_build() {
+        let ws = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if !ws.join("models/qwen3-embedding/Qwen3-Embedding-0.6B-Q8_0.gguf").is_file()
+            || !ws.join("models/siglip2/vision_model_fp16.onnx").is_file()
+        {
+            eprintln!("skipping: models not downloaded");
+            return;
+        }
+        let corpus = tempfile::tempdir().unwrap();
+        let at = |name: &str| corpus.path().join(name);
+        let photo = |name: &str, rgb: [u8; 3]| image::RgbImage::from_pixel(64, 64, image::Rgb(rgb)).save(at(name)).unwrap();
+        std::fs::write(at("miete.txt"), "Mietvertrag Wohnung Lissabon, Kaution 1200 Euro").unwrap();
+        std::fs::write(at("rezept.txt"), "Apfelkuchen mit Zimt und Streuseln backen").unwrap();
+        std::fs::write(at("alt.txt"), "Rechnung Fahrrad Werkstatt").unwrap();
+        std::fs::write(at("lang.txt"), "Reisebericht Portugal Zugfahrt Küste ".repeat(300)).unwrap();
+        photo("rot.png", [220, 20, 20]);
+        photo("blau.png", [20, 20, 220]);
+
+        let key = IndexKey::ephemeral().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let dir = |n: &str| {
+            let d = store.path().join(n);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        };
+        let roots = [corpus.path().to_path_buf()];
+        let mode = HybridMode::PriorsEvent;
+        let update = |old: &Path, new: &Path| HybridIndex::update(old, &roots, &ws, mode, (new, &key)).unwrap();
+        let (v1, v2, full) = (dir("v1"), dir("v2"), dir("full"));
+        assert!(update(&dir("leer"), &v1).is_some(), "no old index: full build");
+        assert!(update(&v1, &v2).is_none(), "nothing changed");
+        assert!(!v2.join("hybrid.json").exists());
+
+        // Same size and mtime but other bytes: only a file that is not read again keeps its old text.
+        let stamp = std::fs::metadata(at("rezept.txt")).unwrap().modified().unwrap();
+        std::fs::write(at("rezept.txt"), "Apfelkuchen mit Zimt und Streuseln essen!").unwrap();
+        std::fs::File::options().write(true).open(at("rezept.txt")).unwrap().set_modified(stamp).unwrap();
+        assert!(update(&v1, &v2).is_none(), "unchanged files are not opened");
+        std::fs::write(at("rezept.txt"), "Apfelkuchen mit Zimt und Streuseln backen").unwrap();
+        std::fs::File::options().write(true).open(at("rezept.txt")).unwrap().set_modified(stamp).unwrap();
+
+        std::fs::write(at("miete.txt"), "Mietvertrag Wohnung Porto, Kaution 900 Euro, Balkon").unwrap();
+        std::fs::write(at("neu.txt"), "Impfpass Hund Tierarzt").unwrap();
+        std::fs::remove_file(at("alt.txt")).unwrap();
+        std::fs::rename(at("blau.png"), at("meer.png")).unwrap();
+        photo("gruen.png", [20, 200, 20]);
+        assert!(update(&v1, &v2).is_some());
+        HybridIndex::build_for_roots(&roots, &ws, mode, Some((&full, &key))).unwrap();
+
+        let rank = |idx: &HybridIndex| -> Vec<(String, PathBuf, f32)> {
+            ["Mietvertrag Porto", "Kuchen backen", "a blue photo", "Rechnung Fahrrad", "Hund impfen", "Zugreise ans Meer"]
+                .iter()
+                .flat_map(|q| idx.search(q, 10).unwrap().into_iter().map(|h| (q.to_string(), h.abs_path, h.score)))
+                .collect()
+        };
+        let expected = rank(&HybridIndex::open(&full, &ws, &key).unwrap());
+        assert_eq!(rank(&HybridIndex::open(&v2, &ws, &key).unwrap()), expected);
+        assert!(expected.iter().any(|(_, p, _)| p.ends_with("meer.png")) && !expected.iter().any(|(_, p, _)| p.ends_with("alt.txt")));
+
+        // The daemon swaps the data under its loaded models.
+        let mut live = HybridIndex::open(&v1, &ws, &key).unwrap();
+        live.reload(&v2, &key).unwrap();
+        assert_eq!(rank(&live), expected);
+        assert!(live.reload(&dir("leer2"), &key).is_err());
+        assert_eq!(rank(&live), expected, "a failed reload keeps the old data");
     }
 }

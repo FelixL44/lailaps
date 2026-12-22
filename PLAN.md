@@ -56,10 +56,12 @@ Ein Generator-Skript (`make_messy_corpus.py`) erzeugt ~3.000 realistisch „unor
 ### 3.1 Vier dünne OS-Adapter (alles andere ist 100 % geteilt)
 | Schicht | macOS Adapter | Windows Adapter |
 | :--- | :--- | :--- |
-| **Dateisystem-Events** | `FSEvents` mit persistenter `FSEventStreamEventId` (`sinceWhen`) | `ReadDirectoryChangesW` / NTFS USN-Journal + schneller `mtime+size`-Abgleich |
+| **Dateisystem-Events** | `FSEvents` (`sinceWhen` im Adapter vorhanden) | `ReadDirectoryChangesW` |
 | **Cloud-Stub-Schutz** | `SF_DATALESS` Flag (keine iCloud-Downloads triggern!) | `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` / `OFFLINE` (keine OneDrive-Downloads triggern!) |
 | **Native Schnell-OCR** | Apple `Vision` (`VNRecognizeTextRequest`, auto DE/EN/ES/PT auf ANE) | `Windows.Media.Ocr` (WinRT) + `RapidOCR` (`onnxruntime`) als sprachstabiler Fallback |
 | **Provenienz & Keystore** | `kMDItemWhereFroms` xattr; macOS Keychain | NTFS `Zone.Identifier` (`HostUrl` / `ReferrerUrl`); Windows Credential Manager / DPAPI |
+
+**Laufende Aktualisierung (FEL-240):** Der Daemon beobachtet die indexierten Ordner und startet nach Änderungen `build --refresh` als eigenen Prozess mit Hintergrund-Priorität (5 s Ruhe abwarten, mindestens 30 s Abstand). Unveränderte Dateien (Pfad, `mtime`, Größe) liefern Text und Vektoren aus dem vorhandenen, versiegelten Index; danach tauscht der Daemon nur die Daten und behält die geladenen Modelle. Was bei gestopptem Daemon passiert ist, findet ein Abgleich beim Start, deshalb werden keine Event-IDs gespeichert. Ordner, die der Prozess gerade nicht lesen darf, behalten ihren letzten Stand.
 
 ### 3.2 Zweigleisige Ingestion: Dokumente & Fotos
 1. **Dokumente & Text (Stufe 1 Fast-Path + Stufe 2 OCR):**
