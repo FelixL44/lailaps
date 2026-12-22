@@ -10,6 +10,7 @@
 //! Strictly 0 vectors / 0 neural embeddings — isolates the exact retrieval gain of high-craft
 //! parsing, OCR, EXIF reverse-geocoding, and OS provenance over `B0`–`B2`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -242,7 +243,7 @@ impl TokenStream for VecStream {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct ExtractedB3Doc {
     pub(crate) abs_path: String,
     pub(crate) content_blake3: String,
@@ -264,6 +265,32 @@ pub(crate) struct ExtractedB3Doc {
     pub(crate) mtime_date: Option<String>,
     /// Place tokens only (offline geocoder / download domain) for the geo prior.
     pub(crate) place_tokens: String,
+}
+
+/// One file as read by an earlier build. Same path, mtime and size = same content, so the next
+/// build takes the text from here instead of parsing or running OCR again (FEL-240).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct KnownFile {
+    pub(crate) mtime_ns: u64,
+    pub(crate) size: u64,
+    /// `None`: blocked by the content secret guard.
+    pub(crate) doc: Option<Box<ExtractedB3Doc>>,
+}
+
+/// Bump whenever extraction yields different text, badges or dates, so old entries are not reused.
+pub(crate) const EXTRACTION_VERSION: u32 = 1;
+
+/// `(abs_path, mtime_ns, size)` of a file on disk.
+pub(crate) type FileStamp = (String, u64, u64);
+
+#[derive(Default)]
+pub(crate) struct Extraction {
+    pub(crate) outcomes: Vec<FileProcessOutcome>,
+    /// Parallel to `outcomes`.
+    pub(crate) stamps: Vec<FileStamp>,
+    pub(crate) blocked: usize,
+    /// How many outcomes came from `known`.
+    pub(crate) reused: usize,
 }
 
 #[derive(Clone)]
@@ -302,8 +329,8 @@ impl B3FulltextIndex {
         let canonical_root = std::fs::canonicalize(corpus_root)
             .with_context(|| format!("Failed to canonicalize {}", corpus_root.display()))?;
         let t0 = Instant::now();
-        let (outcomes, blocked_secrets) = extract_corpus_docs(&canonical_root, workspace_root)?;
-        Self::build_from_outcomes(outcomes, blocked_secrets, persist, t0)
+        let x = extract_corpus_docs(&canonical_root, workspace_root, &HashMap::new())?;
+        Self::build_from_outcomes(x.outcomes, x.blocked, persist, t0)
     }
 
     /// Commits already-extracted documents (shared with the hybrid `S4`/`S5` stages).
@@ -610,17 +637,24 @@ fn folder_range(folder: &str) -> Box<dyn Query> {
 pub(crate) fn extract_corpus_docs(
     canonical_root: &Path,
     workspace_root: &Path,
-) -> Result<(Vec<FileProcessOutcome>, usize)> {
+    known: &HashMap<String, KnownFile>,
+) -> Result<Extraction> {
     let geocoder = OfflineGeoResolver::load_from_workspace(workspace_root)?;
     let ocr_engine = default_ocr_engine();
     let prov_reader = default_provenance_reader();
     // 1. Collect candidate files (pruning excluded & secret dirs immediately)
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut candidates: Vec<(PathBuf, FileStamp)> = Vec::new();
+    let mut unreadable: Vec<PathBuf> = Vec::new();
     let mut blocked_secrets = 0usize;
     let mut stack = vec![canonical_root.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
         let Some(rd) = read_dir_or_warn(&dir) else {
+            // Still there but locked, e.g. this process lacks Full Disk Access: an update keeps what
+            // an earlier build could read instead of dropping it from the index.
+            if std::fs::symlink_metadata(&dir).is_ok() {
+                unreadable.push(dir);
+            }
             continue;
         };
         let mut children: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
@@ -656,8 +690,20 @@ pub(crate) fn extract_corpus_docs(
                     blocked_secrets += 1;
                     continue;
                 }
-                candidates.push(path);
+                let mtime_ns = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos() as u64);
+                let stamp = (path.to_string_lossy().into_owned(), mtime_ns, meta.len());
+                candidates.push((path, stamp));
             }
+        }
+    }
+
+    for (abs, k) in known {
+        if unreadable.iter().any(|dir| Path::new(abs).starts_with(dir)) {
+            candidates.push((abs.into(), (abs.clone(), k.mtime_ns, k.size)));
         }
     }
 
@@ -670,21 +716,42 @@ pub(crate) fn extract_corpus_docs(
         })
         .build()?;
 
-    let outcomes: Vec<FileProcessOutcome> = pool.install(|| {
+    let results: Vec<(FileProcessOutcome, bool)> = pool.install(|| {
         candidates
             .par_iter()
-            .map(|path| {
-                process_single_file_for_b3(
+            .map(|(path, (abs, mtime_ns, size))| {
+                // An mtime of 0 means "unknown", never "unchanged".
+                if let Some(k) = known.get(abs).filter(|k| *mtime_ns != 0 && (k.mtime_ns, k.size) == (*mtime_ns, *size)) {
+                    let outcome = k.doc.clone().map_or(FileProcessOutcome::BlockedSecret, |mut d| {
+                        d.folder_path = relative_folder(path, canonical_root); // the roots may have changed
+                        FileProcessOutcome::Indexed(d)
+                    });
+                    return (outcome, true);
+                }
+                let outcome = process_single_file_for_b3(
                     path,
                     canonical_root,
                     &geocoder,
                     ocr_engine.as_ref(),
                     prov_reader.as_ref(),
-                )
+                );
+                (outcome, false)
             })
             .collect()
     });
-    Ok((outcomes, blocked_secrets))
+    let reused = results.iter().filter(|(_, known)| *known).count();
+    Ok(Extraction {
+        outcomes: results.into_iter().map(|(o, _)| o).collect(),
+        stamps: candidates.into_iter().map(|(_, stamp)| stamp).collect(),
+        blocked: blocked_secrets,
+        reused,
+    })
+}
+
+/// Folder of `path` relative to its index root, always with `/`.
+fn relative_folder(path: &Path, canonical_root: &Path) -> String {
+    let rel = path.strip_prefix(canonical_root).unwrap_or(path).to_string_lossy().replace('\\', "/");
+    Path::new(&rel).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 fn process_single_file_for_b3(
@@ -717,15 +784,7 @@ fn process_single_file_for_b3(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let rel_path = path
-        .strip_prefix(canonical_root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/");
-    let folder_path = Path::new(&rel_path)
-        .parent()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let folder_path = relative_folder(path, canonical_root);
 
     let had_provenance = prov.origin_domain.is_some() || !prov.where_from_urls.is_empty();
     let mut geo_prov_parts: Vec<String> = Vec::new();
@@ -1022,6 +1081,37 @@ fn unpack_files(mut buf: &[u8]) -> Result<Vec<(&str, &[u8])>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn an_update_keeps_files_in_a_folder_it_may_not_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let locked = root.join("Mediathek");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("a.txt"), "Hund im Schnee").unwrap();
+        std::fs::write(root.join("b.txt"), "Rechnung").unwrap();
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let first = extract_corpus_docs(&root, &repo_root, &HashMap::new()).unwrap();
+        let known: HashMap<String, KnownFile> = first
+            .stamps
+            .into_iter()
+            .zip(first.outcomes)
+            .map(|((path, mtime_ns, size), o)| {
+                let FileProcessOutcome::Indexed(d) = o else { panic!("indexed") };
+                (path, KnownFile { mtime_ns, size, doc: Some(d) })
+            })
+            .collect();
+
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let locked_run = extract_corpus_docs(&root, &repo_root, &known).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!((locked_run.outcomes.len(), locked_run.reused), (2, 2));
+
+        std::fs::remove_dir_all(&locked).unwrap();
+        assert_eq!(extract_corpus_docs(&root, &repo_root, &known).unwrap().outcomes.len(), 1, "deleted is deleted");
+    }
 
     #[test]
     fn b3_folder_scope_is_a_hard_filter_and_keeps_scores() {
