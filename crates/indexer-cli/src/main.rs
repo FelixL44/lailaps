@@ -62,6 +62,9 @@ enum Commands {
         /// Open hit N (1-based) of QUERY with the default app.
         #[arg(long)]
         open: Option<usize>,
+        /// `S6` cross-encoder over the top 5: `auto` = only when the first stage is unsure.
+        #[arg(long, value_enum, default_value_t = RerankArg::Off)]
+        rerank: RerankArg,
     },
     /// Download and SHA-256-verify pinned ONNX/GGUF models and offline GeoNames data.
     Setup {
@@ -232,7 +235,7 @@ fn main() -> Result<()> {
 async fn async_main(command: Commands, paths: RuntimePaths) -> Result<()> {
     match command {
         Commands::Build { roots } => run_build_cmd(&paths, &roots),
-        Commands::Search { query, top, open } => run_search_cmd(&paths, query, top, open),
+        Commands::Search { query, top, open, rerank } => run_search_cmd(&paths, query, top, open, rerank),
         Commands::Setup { verify_only } => {
             if verify_only {
                 verify_offline_env()?;
@@ -984,10 +987,26 @@ fn run_build_cmd(paths: &RuntimePaths, roots: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-fn run_search_cmd(paths: &RuntimePaths, query: Option<String>, top: usize, open: Option<usize>) -> Result<()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum RerankArg {
+    Off,
+    Auto,
+    Always,
+}
+
+fn run_search_cmd(
+    paths: &RuntimePaths,
+    query: Option<String>,
+    top: usize,
+    open: Option<usize>,
+    rerank: RerankArg,
+) -> Result<()> {
     verify_offline_env()?;
     let t = std::time::Instant::now();
-    let idx = HybridIndex::open(&paths.index_dir.join(SEARCH_INDEX_DIR), &paths.root_dir)?;
+    let mut idx = HybridIndex::open(&paths.index_dir.join(SEARCH_INDEX_DIR), &paths.root_dir)?;
+    if rerank != RerankArg::Off {
+        idx.enable_rerank(&paths.root_dir, 5, rerank == RerankArg::Auto)?;
+    }
     let load_ms = t.elapsed().as_millis();
 
     let run = |q: &str| -> Result<Vec<SearchResultHit>> {

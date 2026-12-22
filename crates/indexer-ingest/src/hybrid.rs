@@ -30,7 +30,7 @@ use indexer_search::{ascii_fold_lowercase, EmbeddingModelKind, SearchResultHit, 
 use serde::{Deserialize, Serialize};
 use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 
-use crate::bm25f_fulltext::{extract_corpus_docs, B3FulltextIndex, FileProcessOutcome};
+use crate::bm25f_fulltext::{extract_corpus_docs, B3FulltextIndex, ExtractedB3Doc, FileProcessOutcome};
 use crate::dense_text::{DenseStageConfig, DenseTextIndex};
 
 const CHANNEL_DEPTH: usize = 50;
@@ -125,10 +125,12 @@ impl Calibration {
                 (Channel::Bm25, (6.66996, -27.129738)),
                 (Channel::Dense, (33.883144, -19.633085)),
                 (Channel::Photo, (54.319798, -9.494287)),
+                // `dev_s6-routed-k5.calibration.json`
+                (Channel::Rerank, (0.448_026, -0.092_474_49)),
             ]),
             fitted_on_queries: 30,
             samples: HashMap::new(),
-            router_margin: None,
+            router_margin: Some(0.024_308_443),
         }
     }
 }
@@ -216,7 +218,7 @@ impl HybridIndex {
                     .filter(|t| t.len() >= 4)
                     .map(str::to_string)
                     .collect(),
-                rerank_text: rerank_text(&d.header, &d.body),
+                rerank_text: rerank_text(d),
             });
         }
         let indexed_files = meta.len();
@@ -334,6 +336,18 @@ impl HybridIndex {
         self.mode.stage_id()
     }
 
+    /// Switches an opened index to `S6` top-`depth` reranking with the public-dev calibration.
+    pub fn enable_rerank(&mut self, workspace_root: &Path, depth: usize, routed: bool) -> Result<()> {
+        anyhow::ensure!(
+            self.meta.values().any(|m| !m.rerank_text.is_empty()),
+            "Index was built before the reranker existed – run `indexer-pur build` again"
+        );
+        self.mode = HybridMode::Rerank { depth, routed };
+        self.reranker = load_reranker(self.mode, workspace_root)?;
+        self.calibration.get_or_insert_with(Calibration::public_default);
+        Ok(())
+    }
+
     pub fn build_metrics(&self) -> &HybridBuildMetrics {
         &self.metrics
     }
@@ -425,9 +439,13 @@ impl HybridIndex {
         let (mut ranked, parts) = self.first_stage(query)?;
         if let HybridMode::Rerank { depth, routed } = self.mode {
             let tau = self.calibration.as_ref().and_then(|c| c.router_margin);
-            let confident = routed && tau.is_some_and(|t| top_margin(&ranked) >= t);
-            if !confident {
+            let margin = top_margin(&ranked);
+            if routed && tau.is_some_and(|t| margin >= t) {
+                tracing::info!("reranker skipped: top-1 leads by {margin:.2} ≥ τ {:.2}", tau.unwrap_or_default());
+            } else {
+                let t = Instant::now();
                 self.apply_rerank(query, &mut ranked, &parts, depth)?;
+                tracing::info!("reranked top-{depth} in {} ms (top-1 margin was {margin:.2})", t.elapsed().as_millis());
             }
         }
         Ok(ranked
@@ -580,10 +598,17 @@ fn load_reranker(mode: HybridMode, workspace_root: &Path) -> Result<Option<TextE
     }
 }
 
-fn rerank_text(header: &str, body: &str) -> String {
+/// File name + folder (often the strongest cue, e.g. "TranscriptofGrades", and missing from the
+/// identity header) + identity header (language, date, title/place) + body start.
+fn rerank_text(d: &ExtractedB3Doc) -> String {
+    let folder = Path::new(&d.abs_path)
+        .parent()
+        .and_then(Path::file_name)
+        .map(|f| f.to_string_lossy())
+        .unwrap_or_default();
     // Long tokens (base64, hashes) waste the cross-encoder's small token budget.
-    let words: Vec<&str> = body.split_whitespace().filter(|w| w.len() <= 64).take(RERANK_TEXT_WORDS).collect();
-    format!("{header}\n{}", words.join(" "))
+    let words: Vec<&str> = d.body.split_whitespace().filter(|w| w.len() <= 64).take(RERANK_TEXT_WORDS).collect();
+    format!("File: {}\nFolder: {folder}\n{}\n{}", d.filename, d.header, words.join(" "))
 }
 
 fn logit(p: f32) -> f32 {

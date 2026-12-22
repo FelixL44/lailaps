@@ -2,16 +2,16 @@
   "stage_id": "S6-rerank-k5",
   "dataset_name": "public",
   "split_evaluated": "dev",
-  "timestamp_unix": 1797929626,
+  "timestamp_unix": 1797933557,
   "overall": {
     "query_count": 30,
-    "recall_at_1": 0.7,
+    "recall_at_1": 0.6666666666666666,
     "recall_at_5": 0.9333333333333333,
     "recall_at_20": 0.9666666666666667,
     "lenient_recall_at_5": 0.9333333333333333,
-    "mrr_at_10": 0.7947619047619049,
-    "ndcg_at_5": 0.8133757011765766,
-    "ndcg_at_10": 0.8244868122876878
+    "mrr_at_10": 0.7825396825396826,
+    "ndcg_at_5": 0.8125653112921873,
+    "ndcg_at_10": 0.8236764224032985
   },
   "by_primary_slice": {
     "cross_lingual": {
@@ -46,13 +46,13 @@
     },
     "photos_visual": {
       "query_count": 5,
-      "recall_at_1": 0.4,
+      "recall_at_1": 0.0,
       "recall_at_5": 1.0,
       "recall_at_20": 1.0,
       "lenient_recall_at_5": 1.0,
-      "mrr_at_10": 0.6333333333333333,
-      "ndcg_at_5": 0.7271160778714612,
-      "ndcg_at_10": 0.7271160778714612
+      "mrr_at_10": 0.39999999999999997,
+      "ndcg_at_5": 0.5933918912107251,
+      "ndcg_at_10": 0.5933918912107251
     },
     "scans_and_doc_photos": {
       "query_count": 5,
@@ -66,13 +66,13 @@
     },
     "temporal_and_geo": {
       "query_count": 5,
-      "recall_at_1": 0.8,
+      "recall_at_1": 1.0,
       "recall_at_5": 1.0,
       "recall_at_20": 1.0,
       "lenient_recall_at_5": 1.0,
-      "mrr_at_10": 0.8400000000000001,
-      "ndcg_at_5": 0.7944201021603544,
-      "ndcg_at_10": 0.7944201021603544
+      "mrr_at_10": 1.0,
+      "ndcg_at_5": 0.9232819495147545,
+      "ndcg_at_10": 0.9232819495147545
     }
   },
   "by_multi_slice": {
@@ -98,23 +98,23 @@
     },
     "opaque_name": {
       "query_count": 18,
-      "recall_at_1": 0.6111111111111112,
+      "recall_at_1": 0.5,
       "recall_at_5": 0.8888888888888888,
       "recall_at_20": 0.9444444444444444,
       "lenient_recall_at_5": 0.8888888888888888,
-      "mrr_at_10": 0.7394179894179893,
-      "ndcg_at_5": 0.7527727339309632,
-      "ndcg_at_10": 0.7712912524494819
+      "mrr_at_10": 0.6746031746031745,
+      "ndcg_at_5": 0.7156271265252033,
+      "ndcg_at_10": 0.7341456450437219
     },
     "photos_visual": {
       "query_count": 8,
-      "recall_at_1": 0.625,
+      "recall_at_1": 0.375,
       "recall_at_5": 1.0,
       "recall_at_20": 1.0,
       "lenient_recall_at_5": 1.0,
-      "mrr_at_10": 0.7708333333333333,
-      "ndcg_at_5": 0.7860062129518032,
-      "ndcg_at_10": 0.7860062129518032
+      "mrr_at_10": 0.625,
+      "ndcg_at_5": 0.7024285962888432,
+      "ndcg_at_10": 0.7024285962888432
     },
     "scans_and_doc_photos": {
       "query_count": 5,
@@ -128,30 +128,30 @@
     },
     "temporal_and_geo": {
       "query_count": 5,
-      "recall_at_1": 0.8,
+      "recall_at_1": 1.0,
       "recall_at_5": 1.0,
       "recall_at_20": 1.0,
       "lenient_recall_at_5": 1.0,
-      "mrr_at_10": 0.8400000000000001,
-      "ndcg_at_5": 0.7944201021603544,
-      "ndcg_at_10": 0.7944201021603544
+      "mrr_at_10": 1.0,
+      "ndcg_at_5": 0.9232819495147545,
+      "ndcg_at_10": 0.9232819495147545
     }
   },
   "latency": {
     "query_count": 30,
-    "cold_wake_ms": 441.252416,
-    "warm_p50_ms": 444.358875,
-    "warm_p95_ms": 503.88075,
-    "warm_p99_ms": 520.3050420000001,
-    "warm_mean_ms": 411.5431048275863
+    "cold_wake_ms": 472.110208,
+    "warm_p50_ms": 467.129708,
+    "warm_p95_ms": 517.817833,
+    "warm_p99_ms": 530.190042,
+    "warm_mean_ms": 425.6695114482759
   },
   "system_cost": {
-    "phys_footprint_mib": 1338.253547668457,
-    "peak_index_ram_mib": 1284.674919128418,
-    "index_disk_mib": 7.085748672485352,
-    "kb_per_file": 2.4186022135416665,
+    "phys_footprint_mib": 1749.6444931030273,
+    "peak_index_ram_mib": 1380.0500106811523,
+    "index_disk_mib": 7.085373878479004,
+    "kb_per_file": 2.4184742838541666,
     "corpus_files": 3000,
-    "docs_per_min": 997.1783322997779,
-    "photos_per_min": 867.4732004127446
+    "docs_per_min": 1003.333074689289,
+    "photos_per_min": 878.7998866580429
   }
 }
