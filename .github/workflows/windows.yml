@@ -23,6 +23,8 @@ env:
   # these Rust target features to GGML_AVX2/FMA/F16C/BMI2 and forces GGML_NATIVE=OFF.
   RUSTFLAGS: -C target-feature=+sse4.2,+avx,+avx2,+fma,+f16c,+bmi2
   LIBCLANG_PATH: C:\Program Files\LLVM\bin
+  # openssl-src (SQLCipher) needs a native Win32 perl; Git Bash's perl lacks modules its Configure uses.
+  OPENSSL_SRC_PERL: C:\Strawberry\perl\bin\perl.exe
 
 jobs:
   build:
@@ -48,6 +50,7 @@ jobs:
           rustc -Vv
           cmake --version
           "$LIBCLANG_PATH/clang.exe" --version
+          "$OPENSSL_SRC_PERL" --version
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
