@@ -1,0 +1,31 @@
+// The UI's only door to the outside. Requests and answers are IPC v2 messages (crates/indexer-ipc).
+// Inside Tauri the shell forwards them to the local daemon; in a plain browser mock.js answers.
+// shortcut: the Tauri commands `ipc`, `open_path`, `reveal_path` do not exist yet, they arrive with FEL-231.
+(function (root) {
+  'use strict';
+  const tauri = root.__TAURI__;
+
+  const requests = {
+    search: ({ query, requestId, rerank, scope, disabledPriors, limit = 14 }) =>
+      ({ type: 'search', query, limit, request_id: requestId, rerank, scope, disabled_priors: disabledPriors }),
+    listFolders: (prefix, limit = 20) => ({ type: 'list_folders', prefix, limit }),
+  };
+
+  async function call(req) {
+    if (tauri) return tauri.core.invoke('ipc', { request: req });
+    const resp = root.IndexerMock.handle(req);
+    // answer after the latency the daemon would report, so the UI is built for out-of-order async answers
+    await new Promise(r => setTimeout(r, resp.latency_ms || 5));
+    return resp;
+  }
+
+  root.Backend = {
+    isMock: !tauri,
+    requests,
+    search: opts => call(requests.search(opts)),
+    listFolders: (prefix, limit) => call(requests.listFolders(prefix, limit)),
+    thumbUrl: p => p.startsWith('mock-thumb:') ? root.IndexerMock.thumbUrl(p.slice(11)) : tauri.core.convertFileSrc(p),
+    open: path => tauri ? tauri.core.invoke('open_path', { path }) : Promise.resolve(),
+    reveal: path => tauri ? tauri.core.invoke('reveal_path', { path }) : Promise.resolve(),
+  };
+})(typeof window !== 'undefined' ? window : globalThis);

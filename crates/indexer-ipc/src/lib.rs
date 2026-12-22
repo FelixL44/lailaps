@@ -16,13 +16,74 @@ use tokio::sync::watch;
 
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
+/// Wire contract shared with the search UI (`ui/`). `ui/fixtures/ipc-v2.json` holds one example of
+/// every message the UI sends or reads; `fixture_matches_contract` keeps it in sync with these types.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcRequest {
     Ping,
     Status,
-    Search { query: String, limit: usize },
+    Search {
+        query: String,
+        limit: usize,
+        /// Echoed in the answer so the UI can drop answers to queries the user has already typed past.
+        #[serde(default)]
+        request_id: u64,
+        /// `false`: instant stage without the S6 reranker; `true`: refined stage after a typing pause.
+        #[serde(default)]
+        rerank: bool,
+        /// Absolute folder paths (subfolders included). A hard filter, unlike the soft time/type priors.
+        #[serde(default)]
+        scope: Vec<String>,
+        /// `QueryPriorDto::key`s from an earlier answer that the user switched off.
+        #[serde(default)]
+        disabled_priors: Vec<String>,
+    },
+    /// Indexed folders for the `/` picker. `prefix` matches the last path segments (`Fotos/20` → `…/Fotos/2019`).
+    ListFolders { prefix: String, limit: usize },
     Shutdown,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchStage {
+    #[default]
+    Fast,
+    Refined,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HitModality {
+    Photo,
+    Pdf,
+    Document,
+    Spreadsheet,
+    Slides,
+    #[default]
+    Other,
+}
+
+/// Which signal put a hit on the list; the UI shows these as "Gefunden über" chips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasonKind {
+    Filename,
+    Folder,
+    Text,
+    Ocr,
+    ImageContent,
+    Place,
+    Date,
+    Modality,
+    Provenance,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HitReasonDto {
+    pub kind: ReasonKind,
+    /// Display text rendered by the daemon, like `badge` (e.g. `Text S. 1`, `Ort Bariloche`).
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,6 +93,30 @@ pub struct SearchHitDto {
     pub score: f32,
     pub badge: String,
     pub snippet: Option<String>,
+    #[serde(default)]
+    pub modality: HitModality,
+    /// `YYYY-MM-DD`: EXIF capture date for photos, otherwise mtime.
+    #[serde(default)]
+    pub date: Option<String>,
+    #[serde(default)]
+    pub reasons: Vec<HitReasonDto>,
+    /// Local path of a cached thumbnail; never a URL.
+    #[serde(default)]
+    pub thumbnail_path: Option<String>,
+}
+
+/// A time or type hint the query parser understood (soft prior), shown as a removable chip.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueryPriorDto {
+    /// Stable id the UI sends back in `disabled_priors` (e.g. `kind:photo`, `season:summer:2026`).
+    pub key: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderDto {
+    pub path: String,
+    pub file_count: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,8 +141,14 @@ pub enum IpcResponse {
     Pong,
     Status { status: Box<DaemonStatus> },
     SearchResults {
+        request_id: u64,
+        stage: SearchStage,
         hits: Vec<SearchHitDto>,
         latency_ms: f64,
+        priors: Vec<QueryPriorDto>,
+    },
+    Folders {
+        folders: Vec<FolderDto>,
     },
     ShuttingDown,
     Error { message: String },
@@ -229,6 +320,33 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The UI mock and the daemon both build against `ui/fixtures/ipc-v2.json`; a field added, renamed
+    /// or dropped on either side breaks this round-trip.
+    #[test]
+    fn fixture_matches_contract() {
+        #[derive(Serialize, Deserialize)]
+        struct Fixture {
+            requests: Vec<IpcRequest>,
+            responses: Vec<IpcResponse>,
+        }
+        let raw: serde_json::Value =
+            serde_json::from_str(include_str!("../../../ui/fixtures/ipc-v2.json")).unwrap();
+        let typed: Fixture = serde_json::from_value(raw.clone()).unwrap();
+        let back = serde_json::to_value(&typed).unwrap();
+        assert_eq!(normalize_floats(back), normalize_floats(raw));
+    }
+
+    // f32 scores widen to f64 on re-serialization (7.42 → 7.420000076…); compare at f32 precision.
+    fn normalize_floats(v: serde_json::Value) -> serde_json::Value {
+        use serde_json::Value;
+        match v {
+            Value::Number(n) if n.is_f64() => serde_json::json!(n.as_f64().unwrap() as f32),
+            Value::Array(a) => Value::Array(a.into_iter().map(normalize_floats).collect()),
+            Value::Object(o) => Value::Object(o.into_iter().map(|(k, v)| (k, normalize_floats(v))).collect()),
+            other => other,
+        }
+    }
 
     #[tokio::test]
     async fn unix_or_pipe_ipc_roundtrip_and_0600_permissions() {

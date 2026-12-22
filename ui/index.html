@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- 100 % local: no network hosts allowed; thumbnails come from data: (mock) or Tauri's asset protocol -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: asset: http://asset.localhost; style-src 'self' 'unsafe-inline'; script-src 'self'">
+<title>indexer-pur</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="desk">
+  <div class="panel" id="panel" role="dialog" aria-label="Dateisuche">
+    <div class="bar">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" stroke="currentColor" stroke-width="2"/><path d="M15.5 15.5L20 20" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      <div class="field" id="field">
+        <input id="q" type="text" autocomplete="off" spellcheck="false" placeholder="Suchen … (/ für Ordner)" aria-label="Suchbegriff">
+      </div>
+    </div>
+    <div class="body" id="body" hidden></div>
+  </div>
+  <button class="reopen" id="reopen" hidden>Suche geschlossen. Hier klicken (in der App: globaler Tastenkürzel).</button>
+
+  <div class="helper" id="helper" hidden>
+    <div><strong>Mock-Modus mit Beispieldaten.</strong> Antworten kommen aus <code>mock.js</code> im IPC-v2-Format des Daemons, keine echten Dateien.</div>
+    <div class="exs" id="exs">
+      <button class="ex">/Fotos Hund im Schnee</button>
+      <button class="ex">Studienbescheinigung Mexiko</button>
+      <button class="ex">Fotos letzten Sommer</button>
+      <button class="ex">/Fotos/2019</button>
+      <button class="ex">Rechnung Zahnarzt</button>
+      <button class="ex">/Steuer 2024</button>
+    </div>
+    <div class="muted"><code>/</code> Ordner, <kbd>Tab</kbd> übernimmt, <kbd>⌫</kbd> im leeren Feld entfernt ihn. <kbd>↑</kbd><kbd>↓</kbd> wählen, <kbd>↵</kbd> öffnen, <kbd>⌘1</kbd>–<kbd>⌘9</kbd> direkt öffnen (im Browser ggf. <kbd>Ctrl</kbd>), <kbd>⌘↵</kbd> im Ordner zeigen, <kbd>⌥P</kbd> anheften, <kbd>Leertaste</kbd> Vorschau (nach Auswahl), <kbd>⌘C</kbd> Pfad kopieren, <kbd>Esc</kbd> leert bzw. schließt.</div>
+  </div>
+</div>
+<script src="mock.js"></script>
+<script src="backend.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

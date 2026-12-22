@@ -71,6 +71,9 @@ enum Commands {
         /// Run strictly offline and verify already-downloaded artifacts against SHA-256 pins.
         #[arg(long)]
         verify_only: bool,
+        /// Also fetch the opt-in `S7` ceiling model (Qwen3-Embedding-4B, ~4.3 GB; eval only).
+        #[arg(long)]
+        ceiling: bool,
     },
     /// Strictly offline health check of SHA-256 pins, OS adapters, and SQLCipher encryption.
     Verify {
@@ -168,6 +171,12 @@ enum EvalStageArg {
     S2Dim512,
     S3DocVector,
     S3SplitContext,
+    /// `S7` ceiling: `S3-split-context` with Qwen3-Embedding-4B (needs `setup --ceiling`).
+    #[value(name = "s7-dense-4b")]
+    S7Dense4b,
+    /// `S7` ceiling: `s5-priors` with the 4B dense channel.
+    #[value(name = "s7-hybrid-4b")]
+    S7Hybrid4b,
     S4Rrf,
     S4Calibrated,
     S5Mtime,
@@ -199,7 +208,8 @@ fn main() -> Result<()> {
     let allows_setup_network = matches!(
         cli.command,
         Commands::Setup {
-            verify_only: false
+            verify_only: false,
+            ..
         }
     );
     if !allows_setup_network {
@@ -236,11 +246,11 @@ async fn async_main(command: Commands, paths: RuntimePaths) -> Result<()> {
     match command {
         Commands::Build { roots } => run_build_cmd(&paths, &roots),
         Commands::Search { query, top, open, rerank } => run_search_cmd(&paths, query, top, open, rerank),
-        Commands::Setup { verify_only } => {
+        Commands::Setup { verify_only, ceiling } => {
             if verify_only {
                 verify_offline_env()?;
             }
-            setup::run_setup(&paths, verify_only).await
+            setup::run_setup(&paths, verify_only, ceiling).await
         }
         Commands::Verify {
             ephemeral_key,
@@ -448,9 +458,16 @@ async fn run_daemon(
                         }),
                     }
                 }
-                IpcRequest::Search { .. } => IpcResponse::SearchResults {
+                // shortcut: daemon search and folder listing are stubs until FEL-229/FEL-230 keep the index warm here.
+                IpcRequest::Search { request_id, .. } => IpcResponse::SearchResults {
+                    request_id,
+                    stage: indexer_ipc::SearchStage::Fast,
                     hits: Vec::new(),
                     latency_ms: 0.0,
+                    priors: Vec::new(),
+                },
+                IpcRequest::ListFolders { .. } => IpcResponse::Folders {
+                    folders: Vec::new(),
                 },
                 IpcRequest::Shutdown => IpcResponse::ShuttingDown,
             }
@@ -725,6 +742,10 @@ fn run_eval_cmd(
         EvalStageArg::S2Dim1024 => dense_stage(corpus_dir, paths, DenseStageConfig::S2_QWEN3_1024)?,
         EvalStageArg::S2Dim512 => dense_stage(corpus_dir, paths, DenseStageConfig::S2_QWEN3_512)?,
         EvalStageArg::S3DocVector => dense_stage(corpus_dir, paths, DenseStageConfig::S3_DOC_VECTOR)?,
+        EvalStageArg::S7Dense4b => dense_stage(corpus_dir, paths, DenseStageConfig::S7_QWEN3_4B)?,
+        EvalStageArg::S7Hybrid4b => {
+            hybrid_stage(corpus_dir, paths, HybridMode::Ceiling4b, &queries, out_json.as_ref())?
+        }
         EvalStageArg::S3SplitContext => {
             dense_stage(corpus_dir, paths, DenseStageConfig::S3_SPLIT_CONTEXT)?
         }
@@ -806,6 +827,7 @@ impl SearchSystem for B2BaselineAdapter {
         let m = self.0.build_metrics();
         Some(SystemCostSummary {
             phys_footprint_mib: None,
+            resident_mib: None,
             peak_index_ram_mib: m.peak_ram_mib,
             index_disk_mib: Some(m.index_disk_bytes as f64 / (1024.0 * 1024.0)),
             kb_per_file: Some(m.kb_per_file),
@@ -835,6 +857,7 @@ impl SearchSystem for B3BaselineAdapter {
         let m = self.0.build_metrics();
         Some(SystemCostSummary {
             phys_footprint_mib: None,
+            resident_mib: None,
             peak_index_ram_mib: m.peak_ram_mib,
             index_disk_mib: Some(m.index_disk_bytes as f64 / (1024.0 * 1024.0)),
             kb_per_file: Some(m.kb_per_file),
@@ -908,6 +931,7 @@ impl SearchSystem for HybridAdapter {
         let m = self.0.build_metrics();
         Some(SystemCostSummary {
             phys_footprint_mib: None,
+            resident_mib: None,
             peak_index_ram_mib: m.peak_ram_mib,
             index_disk_mib: Some(m.index_disk_bytes as f64 / (1024.0 * 1024.0)),
             kb_per_file: Some(m.kb_per_file),
@@ -937,6 +961,7 @@ impl SearchSystem for DenseAdapter {
         let m = self.0.build_metrics();
         Some(SystemCostSummary {
             phys_footprint_mib: None,
+            resident_mib: None,
             peak_index_ram_mib: m.peak_ram_mib,
             index_disk_mib: Some(m.index_disk_bytes as f64 / (1024.0 * 1024.0)),
             kb_per_file: Some(m.kb_per_file),

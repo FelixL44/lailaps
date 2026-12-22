@@ -1,0 +1,70 @@
+{
+  "requests": [
+    {
+      "type": "search",
+      "query": "Hund im Schnee",
+      "limit": 14,
+      "request_id": 7,
+      "rerank": false,
+      "scope": ["/Users/familie/Bilder/Fotos", "/Volumes/Familie/Fotos"],
+      "disabled_priors": ["season:winter"]
+    },
+    {
+      "type": "list_folders",
+      "prefix": "Fotos/20",
+      "limit": 20
+    }
+  ],
+  "responses": [
+    {
+      "type": "search_results",
+      "request_id": 7,
+      "stage": "refined",
+      "hits": [
+        {
+          "abs_path": "/Users/familie/Bilder/Fotos/2019/IMG_4021.HEIC",
+          "filename": "IMG_4021.HEIC",
+          "score": 7.42,
+          "badge": "Foto · Jan 2019 · Bariloche",
+          "snippet": null,
+          "modality": "photo",
+          "date": "2019-01-14",
+          "reasons": [
+            { "kind": "image_content", "label": "Bildinhalt" },
+            { "kind": "place", "label": "Ort Bariloche" }
+          ],
+          "thumbnail_path": "/Users/familie/Library/Caches/indexer-pur/thumbs/3f9a.jpg"
+        },
+        {
+          "abs_path": "/Users/familie/Dokumente/Uni/Mexiko/Studienbescheinigung_UdeG_2024.pdf",
+          "filename": "Studienbescheinigung_UdeG_2024.pdf",
+          "score": 3.1,
+          "badge": "PDF · S. 1 · Spanisch · Aug 2024",
+          "snippet": "Constancia de estudios: se hace constar que el alumno está inscrito …",
+          "modality": "pdf",
+          "date": "2024-08-20",
+          "reasons": [
+            { "kind": "text", "label": "Text S. 1" }
+          ],
+          "thumbnail_path": null
+        }
+      ],
+      "latency_ms": 84.5,
+      "priors": [
+        { "key": "kind:photo", "label": "Typ: Foto" },
+        { "key": "season:winter", "label": "Zeit: Winter" }
+      ]
+    },
+    {
+      "type": "folders",
+      "folders": [
+        { "path": "/Users/familie/Bilder/Fotos/2019", "file_count": 412 },
+        { "path": "/Users/familie/Bilder/Fotos/2026", "file_count": 1388 }
+      ]
+    },
+    {
+      "type": "error",
+      "message": "Index wird noch aufgebaut"
+    }
+  ]
+}
