@@ -246,7 +246,7 @@ fn main() -> Result<()> {
 async fn async_main(command: Commands, paths: RuntimePaths) -> Result<()> {
     match command {
         Commands::Build { roots } => run_build_cmd(&paths, &roots),
-        Commands::Search { query, top, open, rerank } => run_search_cmd(&paths, query, top, open, rerank),
+        Commands::Search { query, top, open, rerank } => run_search_cmd(&paths, query, top, open, rerank).await,
         Commands::Setup { verify_only, ceiling } => {
             if verify_only {
                 verify_offline_env()?;
@@ -1054,7 +1054,7 @@ enum RerankArg {
     Always,
 }
 
-fn run_search_cmd(
+async fn run_search_cmd(
     paths: &RuntimePaths,
     query: Option<String>,
     top: usize,
@@ -1063,37 +1063,32 @@ fn run_search_cmd(
 ) -> Result<()> {
     verify_offline_env()?;
     let t = std::time::Instant::now();
-    let mut idx = HybridIndex::open(&paths.index_dir.join(SEARCH_INDEX_DIR), &paths.root_dir)?;
-    if rerank != RerankArg::Off {
-        idx.enable_rerank(&paths.root_dir, 5, rerank == RerankArg::Auto)?;
-    }
+    // A running daemon answers warm (~75 ms) instead of loading index + models per call. Its
+    // refined stage is the routed reranker, so `always` stays in-process.
+    let daemon = rerank != RerankArg::Always
+        && matches!(send_request(&paths.ipc_endpoint, &IpcRequest::Ping).await, Ok(IpcResponse::Pong));
+    let local = if daemon {
+        None
+    } else {
+        let mut idx = HybridIndex::open(&paths.index_dir.join(SEARCH_INDEX_DIR), &paths.root_dir)?;
+        if rerank != RerankArg::Off {
+            idx.enable_rerank(&paths.root_dir, 5, rerank == RerankArg::Auto)?;
+        }
+        Some(idx)
+    };
     let load_ms = t.elapsed().as_millis();
 
-    let run = |q: &str| -> Result<Vec<SearchResultHit>> {
-        let t = std::time::Instant::now();
-        let hits = idx.search(q, top)?;
-        for (i, h) in hits.iter().enumerate() {
-            let folder = h.abs_path.parent().map(|p| p.display().to_string()).unwrap_or_default();
-            println!("{:>2}. {}  [{}]\n    {}", i + 1, h.filename, h.badge, folder);
-        }
-        if hits.is_empty() {
-            println!("(no hits)");
-        }
-        println!("    — {} ms", t.elapsed().as_millis());
-        Ok(hits)
-    };
-
     if let Some(q) = query {
-        let hits = run(&q)?;
+        let hits = search_and_print(paths, local.as_ref(), &q, top, rerank).await?;
         if let Some(n) = open {
-            let h = hits.get(n.wrapping_sub(1)).context("--open: no such hit")?;
-            open_with_default_app(&h.abs_path)?;
+            open_with_default_app(hits.get(n.wrapping_sub(1)).context("--open: no such hit")?)?;
         }
         return Ok(());
     }
 
-    println!("Index loaded in {load_ms} ms. Type a query, a hit number to open it, or `q` to quit.");
-    let mut last: Vec<SearchResultHit> = Vec::new();
+    let via = if daemon { "Using the running daemon." } else { &format!("Index loaded in {load_ms} ms.") };
+    println!("{via} Type a query, a hit number to open it, or `q` to quit.");
+    let mut last: Vec<PathBuf> = Vec::new();
     let mut line = String::new();
     loop {
         print!("search> ");
@@ -1109,16 +1104,64 @@ fn run_search_cmd(
             _ => {
                 if let Ok(n) = input.parse::<usize>() {
                     match last.get(n.wrapping_sub(1)) {
-                        Some(h) => open_with_default_app(&h.abs_path)?,
+                        Some(p) => open_with_default_app(p)?,
                         None => println!("no hit #{n}"),
                     }
                 } else {
-                    last = run(input)?;
+                    last = search_and_print(paths, local.as_ref(), input, top, rerank).await?;
                 }
             }
         }
     }
     Ok(())
+}
+
+/// One query against the in-process index (`local`) or else the daemon; prints the hits and
+/// returns their paths for `--open` / opening by number.
+async fn search_and_print(
+    paths: &RuntimePaths,
+    local: Option<&HybridIndex>,
+    q: &str,
+    top: usize,
+    rerank: RerankArg,
+) -> Result<Vec<PathBuf>> {
+    let t = std::time::Instant::now();
+    let hits: Vec<(PathBuf, String, String, Option<String>)> = match local {
+        Some(idx) => idx
+            .search_detailed(q, top, SearchOpts::default(), &[])?
+            .into_iter()
+            .map(|d| (d.hit.abs_path, d.hit.filename, d.hit.badge, d.snippet))
+            .collect(),
+        None => {
+            let req = IpcRequest::Search {
+                query: q.to_string(),
+                limit: top,
+                request_id: 0,
+                rerank: rerank == RerankArg::Auto,
+                scope: Vec::new(),
+                disabled_priors: Vec::new(),
+            };
+            match send_request(&paths.ipc_endpoint, &req).await? {
+                IpcResponse::SearchResults { hits, .. } => {
+                    hits.into_iter().map(|h| (h.abs_path.into(), h.filename, h.badge, h.snippet)).collect()
+                }
+                IpcResponse::Error { message } => bail!("daemon: {message}"),
+                other => bail!("daemon: unexpected answer {other:?}"),
+            }
+        }
+    };
+    for (i, (path, name, badge, snippet)) in hits.iter().enumerate() {
+        let folder = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+        println!("{:>2}. {name}  [{badge}]\n    {folder}", i + 1);
+        if let Some(s) = snippet {
+            println!("    {s}");
+        }
+    }
+    if hits.is_empty() {
+        println!("(no hits)");
+    }
+    println!("    — {} ms{}", t.elapsed().as_millis(), if local.is_none() { " (daemon)" } else { "" });
+    Ok(hits.into_iter().map(|h| h.0).collect())
 }
 
 /// Opens a file with the OS default app (local process launch, no network).

@@ -1,6 +1,7 @@
 //! Warm search for the daemon (FEL-229): the hybrid index plus its models are loaded once on a
 //! dedicated thread and answer IPC v2 `search` requests from the UI.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Instant;
@@ -14,6 +15,8 @@ use tokio::sync::oneshot;
 const RERANK_DEPTH: usize = 5;
 /// Upper bound on `limit` from the socket; the UI asks for 14 hits and 20–50 folders.
 const MAX_LIMIT: usize = 100;
+/// Edge of the square JPEG thumbnails (photo strip + preview column).
+const THUMB_SIZE: u32 = 384;
 
 pub struct SearchJob {
     pub query: String,
@@ -37,6 +40,7 @@ pub enum Job {
 /// (the user has typed on). A running search is not interrupted.
 pub fn spawn_search_worker(index_dir: PathBuf, workspace_root: PathBuf) -> mpsc::Sender<Job> {
     let (tx, rx) = mpsc::channel::<Job>();
+    let thumbs = Thumbs::spawn(index_dir.join("thumbs"));
     std::thread::spawn(move || {
         let t = Instant::now();
         let loaded = open_warm(&index_dir, &workspace_root);
@@ -77,7 +81,7 @@ pub fn spawn_search_worker(index_dir: PathBuf, workspace_root: PathBuf) -> mpsc:
                     error("superseded by a newer search")
                 } else {
                     match &loaded {
-                        Ok((idx, rerank_ok)) => answer(idx, *rerank_ok, &job),
+                        Ok((idx, rerank_ok)) => answer(idx, *rerank_ok, &job, Some(&thumbs)),
                         Err(e) => error(&format!("Kein Suchindex verfügbar: {e:#}")),
                     }
                 };
@@ -112,14 +116,58 @@ fn error(message: &str) -> IpcResponse {
     IpcResponse::Error { message: message.into() }
 }
 
-fn answer(idx: &HybridIndex, rerank_ok: bool, job: &SearchJob) -> IpcResponse {
+/// Thumbnail cache next to the index (same `0700` folder and backup exclusion), keyed by content
+/// hash so renames keep their thumbnail and no path leaks into a file name. A separate thread
+/// fills it after the answer is sent, so a search never waits for image decoding: a photo gets
+/// its thumbnail from the next answer on (usually the refined stage ~250 ms later).
+struct Thumbs {
+    dir: PathBuf,
+    todo: mpsc::Sender<(PathBuf, PathBuf)>,
+}
+
+impl Thumbs {
+    fn spawn(dir: PathBuf) -> Self {
+        let (todo, rx) = mpsc::channel::<(PathBuf, PathBuf)>();
+        let worker_dir = dir.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = std::fs::create_dir_all(&worker_dir) {
+                return tracing::warn!("thumbnails off: {e:#}");
+            }
+            let prov = indexer_os::default_provenance_reader();
+            let mut failed = HashSet::new();
+            for (src, dst) in rx {
+                if dst.is_file() || failed.contains(&src) {
+                    continue;
+                }
+                // Reading an evicted iCloud/OneDrive original would download it (PLAN §6).
+                let local = prov.inspect(&src).is_ok_and(|p| !p.cloud_state.is_cloud_stub());
+                if !local || indexer_search::write_thumbnail(&src, &dst, THUMB_SIZE).is_err() {
+                    failed.insert(src);
+                }
+            }
+        });
+        Self { dir, todo }
+    }
+
+    /// The cached thumbnail, or `None` after queueing it (photos only).
+    fn get(&self, hash: &str, src: &Path) -> Option<String> {
+        let dst = self.dir.join(format!("{hash}.jpg"));
+        if dst.is_file() {
+            return Some(dst.to_string_lossy().into_owned());
+        }
+        let _ = self.todo.send((src.to_path_buf(), dst));
+        None
+    }
+}
+
+fn answer(idx: &HybridIndex, rerank_ok: bool, job: &SearchJob, thumbs: Option<&Thumbs>) -> IpcResponse {
     let off = |prefix: &str| job.disabled_priors.iter().any(|k| k.starts_with(prefix));
     let opts = SearchOpts { rerank: job.rerank && rerank_ok, modality_prior: !off("kind:"), time_prior: !off("time") };
     let limit = job.limit.clamp(1, MAX_LIMIT);
     let scope: Vec<PathBuf> = job.scope.iter().map(PathBuf::from).collect();
     let t = Instant::now();
     let hits = match idx.search_detailed(&job.query, limit, opts, &scope) {
-        Ok(h) => h.into_iter().map(hit_dto).collect(),
+        Ok(h) => h.into_iter().map(|d| hit_dto(d, thumbs)).collect(),
         Err(e) => return error(&format!("Suche fehlgeschlagen: {e:#}")),
     };
     let (modality, time) = idx.query_priors(&job.query);
@@ -132,7 +180,7 @@ fn answer(idx: &HybridIndex, rerank_ok: bool, job: &SearchJob) -> IpcResponse {
     }
 }
 
-fn hit_dto(d: DetailedHit) -> SearchHitDto {
+fn hit_dto(d: DetailedHit, thumbs: Option<&Thumbs>) -> SearchHitDto {
     let mut reasons = Vec::new();
     let mut add = |kind, label: String| reasons.push(HitReasonDto { kind, label });
     if d.keyword {
@@ -152,17 +200,22 @@ fn hit_dto(d: DetailedHit) -> SearchHitDto {
             add(ReasonKind::Date, format!("Datum {}", month_year(date)));
         }
     }
+    let modality = modality_of(&d.hit.filename);
+    // shortcut: photos only; PDF page previews need a renderer, add one if the preview column misses it.
+    let thumbnail_path = match (modality, thumbs) {
+        (HitModality::Photo, Some(t)) => t.get(&d.hit.content_blake3, &d.hit.abs_path),
+        _ => None,
+    };
     SearchHitDto {
-        modality: modality_of(&d.hit.filename),
+        modality,
         abs_path: d.hit.abs_path.to_string_lossy().into_owned(),
         filename: d.hit.filename,
         score: d.hit.score,
         badge: d.hit.badge,
-        // shortcut: no snippet or thumbnail yet; the thumbnail cache comes with FEL-231.
-        snippet: None,
+        snippet: d.snippet,
         date: d.date,
         reasons,
-        thumbnail_path: None,
+        thumbnail_path,
     }
 }
 
@@ -234,8 +287,9 @@ mod tests {
             photo: true,
             time_match: true,
             place: Some("bariloche".into()),
+            snippet: None,
         };
-        let dto = hit_dto(d);
+        let dto = hit_dto(d, None);
         assert_eq!(dto.modality, HitModality::Photo);
         let labels: Vec<_> = dto.reasons.iter().map(|r| r.label.as_str()).collect();
         assert_eq!(labels, ["Bildinhalt", "Ort Bariloche", "Datum Jan 2019"]);
@@ -244,6 +298,22 @@ mod tests {
         let chips: Vec<_> = chips.iter().map(|c| (c.key.as_str(), c.label.as_str())).collect();
         assert_eq!(chips, [("kind:photo", "Typ: Foto"), ("time", "Zeit: Sommer 2026")]);
         assert!(prior_chips(QueryModality::Unknown, TimeHint::default()).is_empty());
+    }
+
+    #[test]
+    fn thumbnails_are_queued_then_served_from_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("IMG_1.png");
+        image::RgbImage::from_pixel(50, 30, image::Rgb([0, 120, 0])).save(&src).unwrap();
+        let thumbs = Thumbs::spawn(dir.path().join("thumbs"));
+        assert_eq!(thumbs.get("h1", &src), None, "first ask only queues");
+        let cached = dir.path().join("thumbs/h1.jpg");
+        let t0 = Instant::now();
+        while !cached.is_file() && t0.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(thumbs.get("h1", &src), Some(cached.to_string_lossy().into_owned()));
+        assert_eq!(thumbs.get("h2", &dir.path().join("gone.jpg")), None, "undecodable stays without thumbnail");
     }
 
     #[test]

@@ -26,7 +26,7 @@ use indexer_os::current_memory_footprint_bytes;
 use indexer_search::priors::{
     parse_modality, parse_time, query_place_candidates, time_agreement, QueryModality, TimeHint,
 };
-use indexer_search::{ascii_fold_lowercase, EmbeddingModelKind, SearchResultHit, SiglipEncoder, TextEmbedder};
+use indexer_search::{ascii_fold_lowercase, clean_query_tokens, EmbeddingModelKind, SearchResultHit, SiglipEncoder, TextEmbedder};
 use serde::{Deserialize, Serialize};
 use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 
@@ -40,6 +40,8 @@ const TIME_PRIOR_LOGIT: f32 = 1.2;
 const GEO_PRIOR_LOGIT: f32 = 1.0;
 /// Body words stored per file for the cross-encoder (it reads ≤ `RERANK_MAX_DOC_TOKENS` anyway).
 const RERANK_TEXT_WORDS: usize = 300;
+/// Words in a hit's snippet (one UI line plus the preview column).
+const SNIPPET_WORDS: usize = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HybridMode {
@@ -207,6 +209,8 @@ pub struct DetailedHit {
     pub time_match: bool,
     /// Query token that matched one of the file's offline-geo places.
     pub place: Option<String>,
+    /// Body words around the first query word (`None` for files without text, e.g. photos).
+    pub snippet: Option<String>,
 }
 
 pub struct HybridIndex {
@@ -592,6 +596,7 @@ impl HybridIndex {
                     photo: found(&h, |e| e.photo_miss, |e| e.dense_miss),
                     time_match: time_agreement(&time, m.event_date.as_deref()) > 0,
                     place: places.iter().find(|t| m.places.contains(*t)).cloned(),
+                    snippet: snippet(&m.rerank_text, query),
                     hit: SearchResultHit {
                         abs_path: path.into(),
                         content_blake3: h,
@@ -891,6 +896,36 @@ fn rerank_text(d: &ExtractedB3Doc) -> String {
     format!("File: {}\nFolder: {folder}\n{}\n{}", d.filename, d.header, words.join(" "))
 }
 
+/// `SNIPPET_WORDS` body words of `rerank_text` (see [`rerank_text`]) starting a few words before
+/// the first query word they contain, else the body start.
+/// shortcut: only the stored first `RERANK_TEXT_WORDS` body words are searched, so a match deeper
+/// in a long document shows the beginning; store per-chunk offsets if users miss it.
+fn snippet(rerank_text: &str, query: &str) -> Option<String> {
+    let body = rerank_text.splitn(4, '\n').nth(3)?; // File / Folder / identity header / body
+    let words: Vec<&str> = body.split_whitespace().collect();
+    if words.is_empty() {
+        return None;
+    }
+    let terms: Vec<String> = clean_query_tokens(query).iter().map(|t| ascii_fold_lowercase(t)).collect();
+    let first = words
+        .iter()
+        .position(|w| {
+            let w = ascii_fold_lowercase(w);
+            terms.iter().any(|t| t.len() >= 3 && w.contains(t.as_str()))
+        })
+        .unwrap_or(0);
+    let start = first.saturating_sub(5);
+    let end = (start + SNIPPET_WORDS).min(words.len());
+    let mut out = words[start..end].join(" ");
+    if start > 0 {
+        out.insert_str(0, "… ");
+    }
+    if end < words.len() {
+        out.push_str(" …");
+    }
+    Some(out)
+}
+
 fn logit(p: f32) -> f32 {
     let p = p.clamp(1e-6, 1.0 - 1e-6);
     (p / (1.0 - p)).ln()
@@ -1050,6 +1085,21 @@ mod tests {
         assert_eq!(names("dokumente"), [(p("Dokumente"), 1)], "folders with only subfolders are listed");
         assert_eq!(names("")[0], (format!("{sep}r"), 6), "empty prefix starts with the root (6 paths incl. the copy)");
         assert_eq!(names("r/Fotos"), [(p("Fotos"), 2), (p("Fotos2"), 1)], "last segment is a prefix");
+    }
+
+    #[test]
+    fn snippet_starts_near_the_first_query_word() {
+        let body: Vec<String> = (0..60).map(|i| format!("w{i}")).collect();
+        let mut words = body.clone();
+        words[40] = "Kaution".into();
+        let text = format!("File: x.pdf\nFolder: Miete\n[de | 2024-01-01 | Mietvertrag]\n{}", words.join(" "));
+        let s = snippet(&text, "die Kaution für Lissabon").unwrap();
+        assert!(s.starts_with("… w35 ") && s.contains("Kaution") && s.ends_with(" …"), "{s}");
+        assert_eq!(s.split_whitespace().filter(|w| *w != "…").count(), SNIPPET_WORDS);
+        // No match: body start; photos (no body) and pre-FEL-202 indexes (empty text): none.
+        assert!(snippet(&text, "Zebra").unwrap().starts_with("w0 "));
+        assert_eq!(snippet("File: a.jpg\nFolder: F\n[und | undated | ]\n", "Hund"), None);
+        assert_eq!(snippet("", "Hund"), None);
     }
 
     #[test]
