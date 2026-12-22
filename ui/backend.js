@@ -1,6 +1,5 @@
 // The UI's only door to the outside. Requests and answers are IPC v2 messages (crates/indexer-ipc).
-// Inside Tauri the shell forwards them to the local daemon; in a plain browser mock.js answers.
-// shortcut: the Tauri commands `ipc`, `open_path`, `reveal_path` do not exist yet, they arrive with FEL-231.
+// Inside Tauri the shell (crates/indexer-app) forwards them to the local daemon; in a plain browser mock.js answers.
 (function (root) {
   'use strict';
   const tauri = root.__TAURI__;
