@@ -201,26 +201,37 @@ fn macos_ocr_pdf_pages(path: &Path, pages_1based: &[u32]) -> Result<OcrOutput> {
     })
 }
 
-#[cfg(target_os = "windows")]
-fn windows_ocr_image(path: &Path) -> Result<OcrOutput> {
-    let escaped = path.to_string_lossy().replace('\'', "''");
-    let ps_script = format!(
-        "Add-Type -AssemblyName System.Runtime.WindowsRuntime; \
-         $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }})[0]; \
-         Function Await($WinRtTask, $ResultType) {{ $asTask = $asTaskGeneric.MakeGenericMethod($ResultType); $netTask = $asTask.Invoke($null, @($WinRtTask)); $netTask.Wait(-1) | Out-Null; $netTask.Result }}; \
+/// Env var that carries the file path into the PowerShell child. The path never goes into the
+/// script text: PowerShell also treats U+2018..U+201B as quotes, so escaping `'` is not enough.
+#[cfg(any(target_os = "windows", test))]
+const OCR_PATH_ENV: &str = "INDEXER_OCR_PATH";
+
+#[cfg(any(target_os = "windows", test))]
+fn powershell_command(script: &str, path: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env(OCR_PATH_ENV, path);
+    cmd
+}
+
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_OCR_IMAGE_SCRIPT: &str = "Add-Type -AssemblyName System.Runtime.WindowsRuntime; \
+         $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]; \
+         Function Await($WinRtTask, $ResultType) { $asTask = $asTaskGeneric.MakeGenericMethod($ResultType); $netTask = $asTask.Invoke($null, @($WinRtTask)); $netTask.Wait(-1) | Out-Null; $netTask.Result }; \
          [Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime] | Out-Null; \
          [Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics,ContentType=WindowsRuntime] | Out-Null; \
          [Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime] | Out-Null; \
-         $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync('{escaped}')) ([Windows.Storage.StorageFile]); \
+         $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($env:INDEXER_OCR_PATH)) ([Windows.Storage.StorageFile]); \
          $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream]); \
          $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder]); \
          $bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap]); \
          $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages(); \
          $res = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult]); \
-         Write-Output $res.Text"
-    );
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+         Write-Output $res.Text";
+
+#[cfg(target_os = "windows")]
+fn windows_ocr_image(path: &Path) -> Result<OcrOutput> {
+    let out = powershell_command(WINDOWS_OCR_IMAGE_SCRIPT, path)
         .output()
         .context("Failed to execute Windows.Media.Ocr")?;
     if !out.status.success() {
@@ -239,7 +250,6 @@ fn windows_ocr_image(path: &Path) -> Result<OcrOutput> {
 
 #[cfg(target_os = "windows")]
 fn windows_ocr_pdf_pages(path: &Path, pages_1based: &[u32]) -> Result<OcrOutput> {
-    let escaped = path.to_string_lossy().replace('\'', "''");
     let page_indices: Vec<String> = pages_1based
         .iter()
         .filter(|&&p| p >= 1)
@@ -254,8 +264,25 @@ fn windows_ocr_pdf_pages(path: &Path, pages_1based: &[u32]) -> Result<OcrOutput>
             engine: "windows-data-pdf-ocr".to_string(),
         });
     }
-    let pages_csv = page_indices.join(",");
-    let ps_script = format!(
+    let ps_script = windows_ocr_pdf_script(&page_indices.join(","));
+    let out = powershell_command(&ps_script, path)
+        .output()
+        .context("Failed to execute Windows PDF + Media.Ocr")?;
+    let full_text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let word_count = count_meaningful_words(&full_text);
+    Ok(OcrOutput {
+        full_text,
+        word_count,
+        mean_confidence: if word_count > 0 { 0.85 } else { 0.0 },
+        blocks: Vec::new(),
+        engine: "windows-data-pdf-ocr".to_string(),
+    })
+}
+
+/// `pages_csv` is digits and commas built from `u32`s, never user text.
+#[cfg(any(target_os = "windows", test))]
+fn windows_ocr_pdf_script(pages_csv: &str) -> String {
+    format!(
         "Add-Type -AssemblyName System.Runtime.WindowsRuntime; \
          $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }})[0]; \
          $asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction' }})[0]; \
@@ -264,7 +291,7 @@ fn windows_ocr_pdf_pages(path: &Path, pages_1based: &[u32]) -> Result<OcrOutput>
          [Windows.Data.Pdf.PdfDocument,Windows.Data.Pdf,ContentType=WindowsRuntime] | Out-Null; \
          [Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics,ContentType=WindowsRuntime] | Out-Null; \
          [Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime] | Out-Null; \
-         $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync('{escaped}')) ([Windows.Storage.StorageFile]); \
+         $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($env:INDEXER_OCR_PATH)) ([Windows.Storage.StorageFile]); \
          $pdf = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument]); \
          $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages(); \
          foreach ($idx in @({pages_csv})) {{ \
@@ -278,20 +305,7 @@ fn windows_ocr_pdf_pages(path: &Path, pages_1based: &[u32]) -> Result<OcrOutput>
              Write-Output $res.Text \
            }} \
          }}"
-    );
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
-        .output()
-        .context("Failed to execute Windows PDF + Media.Ocr")?;
-    let full_text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let word_count = count_meaningful_words(&full_text);
-    Ok(OcrOutput {
-        full_text,
-        word_count,
-        mean_confidence: if word_count > 0 { 0.85 } else { 0.0 },
-        blocks: Vec::new(),
-        engine: "windows-data-pdf-ocr".to_string(),
-    })
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -316,9 +330,31 @@ pub fn decode_image_rgb_square(path: &Path, size: u32) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// shortcut: no native decoder on Windows yet (WIC would cover HEIC there); non-JPEG/PNG/WebP
-/// photos get no SigLIP vector until FEL-203's Windows pass.
+/// shortcut: always fails off macOS, so HEIC/HEIF (and anything else the `image` crate cannot read)
+/// gets no SigLIP vector on Windows and is found only via filename/EXIF/OCR; upgrade to a WIC decoder
+/// (`IWICImagingFactory`, needs the `windows` crate's COM bindings + the HEIF Store extension) once
+/// the Windows eval shows HEIC photo recall matters (FEL-234).
 #[cfg(not(target_os = "macos"))]
 pub fn decode_image_rgb_square(path: &Path, _size: u32) -> Result<Vec<u8>> {
     bail!("no OS image decoder for {} on this platform", path.display())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn powershell_ocr_never_puts_the_path_into_the_script() {
+        // U+2019 closes a PowerShell single-quoted string just like `'` does.
+        let evil = Path::new("C:\\Fotos\\a\u{2019}); Remove-Item -Recurse C:\\ ; (\u{2018}x.png");
+        for script in [WINDOWS_OCR_IMAGE_SCRIPT.to_string(), windows_ocr_pdf_script("0,1")] {
+            assert!(script.contains(&format!("$env:{OCR_PATH_ENV}")));
+            let cmd = powershell_command(&script, evil);
+            for arg in cmd.get_args() {
+                assert!(!arg.to_string_lossy().contains("Remove-Item"), "path leaked into argv");
+            }
+            let env: Vec<_> = cmd.get_envs().collect();
+            assert_eq!(env, [(std::ffi::OsStr::new(OCR_PATH_ENV), Some(evil.as_os_str()))]);
+        }
+    }
 }

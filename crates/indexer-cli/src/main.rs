@@ -25,8 +25,8 @@ use indexer_ingest::{
 use indexer_ipc::{send_request, serve_local_ipc, DaemonStatus, IpcRequest, IpcResponse};
 use indexer_os::{
     current_memory_footprint_bytes, default_fs_watcher, default_keystore, default_ocr_engine,
-    default_provenance_reader, enter_background_indexing_mode, InMemoryKeystore, Keystore,
-    DEFAULT_KEYSTORE_ACCOUNT, DEFAULT_KEYSTORE_SERVICE,
+    default_provenance_reader, enter_background_indexing_mode, DbMasterKey, InMemoryKeystore,
+    Keystore, DEFAULT_KEYSTORE_ACCOUNT, DEFAULT_KEYSTORE_SERVICE,
 };
 use indexer_search::{B2MetadataIndex, OsSearchBaseline, OsSearchMode, SearchResultHit};
 use tokio::sync::watch;
@@ -303,6 +303,22 @@ fn resolve_keystore(ephemeral_key: bool) -> Box<dyn Keystore> {
     }
 }
 
+/// `--ephemeral-key` is a fresh random key per run, so it also needs a throwaway DB: the real file
+/// from an earlier run is encrypted with another key and would fail to open (FEL-234).
+/// The returned `TempDir` must outlive the store.
+fn open_store(
+    paths: &RuntimePaths,
+    ephemeral_key: bool,
+    master_key: &DbMasterKey,
+) -> Result<(EncryptedStore, Option<tempfile::TempDir>)> {
+    if !ephemeral_key {
+        return Ok((EncryptedStore::open(&paths.sqlcipher_db_path, master_key)?, None));
+    }
+    let tmp = tempfile::tempdir()?;
+    let store = EncryptedStore::open(&tmp.path().join("ephemeral.sqlcipher.db"), master_key)?;
+    Ok((store, Some(tmp)))
+}
+
 fn run_verify(paths: &RuntimePaths, ephemeral_key: bool, as_json: bool) -> Result<()> {
     verify_offline_env()?;
     let artifacts = verify_all_artifacts(&paths.root_dir)?;
@@ -315,12 +331,7 @@ fn run_verify(paths: &RuntimePaths, ephemeral_key: bool, as_json: bool) -> Resul
 
     let master_key =
         keystore.get_or_create_master_key(DEFAULT_KEYSTORE_SERVICE, DEFAULT_KEYSTORE_ACCOUNT)?;
-    let store = if ephemeral_key {
-        let tmp = tempfile::tempdir()?;
-        EncryptedStore::open(&tmp.path().join("verify.sqlcipher.db"), &master_key)?
-    } else {
-        EncryptedStore::open(&paths.sqlcipher_db_path, &master_key)?
-    };
+    let (store, _tmp) = open_store(paths, ephemeral_key, &master_key)?;
     let stats = store.stats()?;
     let mem_bytes = current_memory_footprint_bytes();
 
@@ -392,10 +403,8 @@ async fn run_daemon(
 
     let master_key =
         keystore.get_or_create_master_key(DEFAULT_KEYSTORE_SERVICE, DEFAULT_KEYSTORE_ACCOUNT)?;
-    let store = Arc::new(Mutex::new(EncryptedStore::open(
-        &paths.sqlcipher_db_path,
-        &master_key,
-    )?));
+    let (store, _tmp) = open_store(paths, ephemeral_key, &master_key)?;
+    let store = Arc::new(Mutex::new(store));
 
     let endpoint = endpoint_override.unwrap_or_else(|| paths.ipc_endpoint.clone());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1126,14 +1135,7 @@ fn run_index_cmd(
     let keystore = resolve_keystore(ephemeral_key);
     let master_key =
         keystore.get_or_create_master_key(DEFAULT_KEYSTORE_SERVICE, DEFAULT_KEYSTORE_ACCOUNT)?;
-    let temp_holder = tempfile::tempdir()?;
-    let db_path = if ephemeral_key {
-        temp_holder.path().join("ephemeral_index.sqlcipher.db")
-    } else {
-        paths.sqlcipher_db_path.clone()
-    };
-
-    let store = EncryptedStore::open(&db_path, &master_key)?;
+    let (store, _tmp) = open_store(paths, ephemeral_key, &master_key)?;
     let provenance = default_provenance_reader();
     let ocr_engine = default_ocr_engine();
 
@@ -1192,4 +1194,26 @@ fn run_index_cmd(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ephemeral_key_restarts_with_a_fresh_db() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::from_root(root.path());
+        // Two daemon starts = two different random keys.
+        let first = DbMasterKey::generate_random().unwrap();
+        let second = DbMasterKey::generate_random().unwrap();
+
+        let (_s1, _t1) = open_store(&paths, true, &first).unwrap();
+        let (_s2, _t2) = open_store(&paths, true, &second).unwrap();
+        assert!(!paths.sqlcipher_db_path.exists(), "ephemeral run must not touch the real DB");
+
+        // The bug this guards against: the persistent file rejects a second, different key.
+        drop(open_store(&paths, false, &first).unwrap());
+        assert!(open_store(&paths, false, &second).is_err());
+    }
 }
