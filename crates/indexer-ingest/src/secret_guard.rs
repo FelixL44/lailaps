@@ -131,6 +131,17 @@ pub fn should_prune_directory(dir_path: &Path) -> bool {
     if PRUNED_DIR_SUFFIXES_LOWER.iter().any(|sfx| name.ends_with(sfx)) {
         return true;
     }
+    // Inside a Photos library package only the originals are user files: resources/derivatives are
+    // duplicate previews, database/, scopes/, private/ are app internals. "masters" = pre-2015 layout.
+    // shortcut: originals offloaded to iCloud ("Optimize Mac Storage") are absent from originals/
+    // and stay unindexed; map their resources/derivatives preview by UUID once that recall matters.
+    let in_photos_library = dir_path
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|p| p.to_string_lossy().to_lowercase().ends_with(".photoslibrary"));
+    if in_photos_library && !matches!(name.as_str(), "originals" | "masters") {
+        return true;
+    }
 
     let full_norm = dir_path.to_string_lossy().replace('\\', "/").to_lowercase();
     if PRUNED_BROWSER_SUBPATHS_LOWER
@@ -140,6 +151,26 @@ pub fn should_prune_directory(dir_path: &Path) -> bool {
         return true;
     }
     false
+}
+
+#[cfg(target_os = "macos")]
+const ACCESS_HINT: &str = "Grant Full Disk Access to the app running the indexer (Terminal or indexer-pur): \
+System Settings > Privacy & Security > Full Disk Access (Systemeinstellungen > Datenschutz & Sicherheit > \
+Festplattenvollzugriff), then restart it. The Photos library needs this.";
+#[cfg(not(target_os = "macos"))]
+const ACCESS_HINT: &str = "Check the folder's permissions for the current user (Properties > Security).";
+
+/// `read_dir` for the crawlers: a TCC-protected folder (Photos library, Mail, ...) fails with
+/// "Operation not permitted"; warn with the fix instead of silently indexing nothing.
+pub(crate) fn read_dir_or_warn(dir: &Path) -> Option<std::fs::ReadDir> {
+    match std::fs::read_dir(dir) {
+        Ok(rd) => Some(rd),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            tracing::warn!("no access to {}: {e}. {ACCESS_HINT}", dir.display());
+            None
+        }
+        Err(_) => None,
+    }
 }
 
 /// Returns `true` for large VM / OS installer disk images that should never be indexed.
@@ -405,6 +436,13 @@ mod tests {
         assert!(should_prune_directory(Path::new("/Users/me/Library/Caches")));
         assert!(should_prune_directory(Path::new("/Users/me/VMs/Ubuntu.vmwarevm")));
         assert!(!should_prune_directory(Path::new("/Users/me/Documents/Uni_Ausland")));
+        let lib = Path::new("/Users/me/Pictures/Photos Library.photoslibrary");
+        assert!(!should_prune_directory(lib));
+        assert!(!should_prune_directory(&lib.join("originals")));
+        assert!(!should_prune_directory(&lib.join("originals/A")));
+        assert!(should_prune_directory(&lib.join("resources")));
+        assert!(should_prune_directory(&lib.join("database")));
+        assert!(!should_prune_directory(Path::new("/Users/me/Pictures/resources")));
 
         assert_eq!(
             classify_secret_path(Path::new("/Users/me/proj/.env.production")),
