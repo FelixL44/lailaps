@@ -1,0 +1,74 @@
+# Windows x86_64 (MSVC) build + smoke tests (FEL-203 / FEL-231).
+# No secrets, read-only token, actions pinned by commit SHA. Models are never downloaded here.
+name: windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: x86_64-pc-windows-msvc
+  # Fixed x86-64-v3 feature set instead of target-cpu=native: the binary must run on any
+  # AVX2 PC (Haswell / Zen 1 and newer), not just on the runner's CPU. llama-cpp-sys-2 maps
+  # these Rust target features to GGML_AVX2/FMA/F16C/BMI2 and forces GGML_NATIVE=OFF.
+  RUSTFLAGS: -C target-feature=+sse4.2,+avx,+avx2,+fma,+f16c,+bmi2
+  LIBCLANG_PATH: C:\Program Files\LLVM\bin
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: No private data or models tracked
+        run: |
+          leaked=$(git ls-files -- 'eval/personal/*' '.indexer/*' 'models/*' '*.gguf' '*.onnx')
+          if [ -n "$leaked" ]; then echo "::error::private/model files are tracked:"; echo "$leaked"; exit 1; fi
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --target "$TARGET"
+          rustup default stable
+          rustc -Vv
+          cmake --version
+          "$LIBCLANG_PATH/clang.exe" --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build indexer-pur.exe (release)
+        run: cargo build --release --locked -p indexer-cli --target "$TARGET"
+
+      - name: ggml was built for AVX2, not for the runner CPU
+        run: |
+          cache=$(ls target/$TARGET/release/build/llama-cpp-sys-2-*/out/build/CMakeCache.txt | head -1)
+          echo "$cache"
+          grep -E '^GGML_(NATIVE|AVX|AVX2|AVX512|FMA|F16C|BMI2)(:|_)' "$cache" || true
+          grep -q '^GGML_NATIVE:BOOL=OFF' "$cache"
+          grep -q '^GGML_AVX2:BOOL=ON' "$cache"
+
+      - name: Smoke test the binary
+        run: |
+          exe=target/$TARGET/release/indexer-pur.exe
+          "$exe" --help
+          "$exe" verify --help
+          echo "DLLs next to the exe (must ship with the installer):"
+          ls target/$TARGET/release/*.dll 2>/dev/null || echo "(none)"
+
+      - name: Tests (indexer-os, indexer-core, indexer-ipc)
+        run: cargo test --release --locked --target "$TARGET" -p indexer-os -p indexer-core -p indexer-ipc
