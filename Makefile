@@ -70,7 +70,7 @@ eval-public: build
 		--out-md eval/public/reports/spotlight_spotcheck_dev.md
 
 
-# FEL-200: S1–S3 dense text ablation (needs `make setup` for bge-m3 + Qwen3-Embedding GGUFs)
+# FEL-200: S1–S3 dense text ablation (`s1` needs bge-m3 from `indexer-pur setup --ceiling`)
 DENSE_STAGES := s1 s2-1024 s2-512 s3-doc-vector s3-split-context
 eval-dense: build
 	@test -d eval/public/corpus || uv run --project eval --python 3.12 python eval/make_messy_corpus.py --target-files 3000

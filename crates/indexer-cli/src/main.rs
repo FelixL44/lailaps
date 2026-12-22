@@ -28,7 +28,7 @@ use indexer_os::{
     default_provenance_reader, enter_background_indexing_mode, DbMasterKey, InMemoryKeystore,
     Keystore, DEFAULT_KEYSTORE_ACCOUNT, DEFAULT_KEYSTORE_SERVICE,
 };
-use indexer_search::{B2MetadataIndex, OsSearchBaseline, OsSearchMode, SearchResultHit};
+use indexer_search::{B2MetadataIndex, OsSearchBaseline, OsSearchMode};
 use tokio::sync::watch;
 
 #[derive(Debug, Parser)]
@@ -72,7 +72,7 @@ enum Commands {
         /// Run strictly offline and verify already-downloaded artifacts against SHA-256 pins.
         #[arg(long)]
         verify_only: bool,
-        /// Also fetch the opt-in `S7` ceiling model (Qwen3-Embedding-4B, ~4.3 GB; eval only).
+        /// Also fetch the eval-only models (`S1` bge-m3, `S7` ceiling Qwen3-Embedding-4B; ~4.9 GB).
         #[arg(long)]
         ceiling: bool,
     },

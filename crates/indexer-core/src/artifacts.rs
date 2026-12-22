@@ -130,16 +130,6 @@ pub const PINNED_ARTIFACTS: &[ArtifactSpec] = &[
         },
     },
     ArtifactSpec {
-        id: "bge-m3-q8_0",
-        group: "bge-m3",
-        target_rel_path: "models/bge-m3/bge-m3-q8_0.gguf",
-        expected_size_bytes: 634_553_760,
-        expected_sha256: "aa473d51f451a22f0fcf39ba3330c14bed38a385712b1113440f69df4047a173",
-        source: ArtifactSource::RemoteHttps {
-            url: "https://huggingface.co/ggml-org/bge-m3-Q8_0-GGUF/resolve/9eba04c5d75ba5a1595e45de734d36bef4e5cb98/bge-m3-q8_0.gguf",
-        },
-    },
-    ArtifactSpec {
         id: "geonames-cities15000",
         group: "geonames",
         target_rel_path: "data/geonames/cities15000_enriched.tsv",
@@ -234,18 +224,30 @@ pub fn verify_single_artifact(root_dir: &Path, spec: &ArtifactSpec) -> Result<Ar
     })
 }
 
-/// Opt-in `S7` ceiling models (`setup --ceiling`): never part of the default install or of
-/// `verify_all_artifacts`, because the product never loads them.
-pub const CEILING_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
-    id: "qwen3-embedding-4b-q8_0",
-    group: "qwen3-embedding",
-    target_rel_path: "models/qwen3-embedding/Qwen3-Embedding-4B-Q8_0.gguf",
-    expected_size_bytes: 4_279_660_224,
-    expected_sha256: "b60ae5ce2dd6a0b77f82cadf21def1f310a3e10cde380ad0081b07a9d416949d",
-    source: ArtifactSource::RemoteHttps {
-        url: "https://huggingface.co/Qwen/Qwen3-Embedding-4B-GGUF/resolve/f4602530db1d980e16da9d7d3a70294cf5c190be/Qwen3-Embedding-4B-Q8_0.gguf",
+/// Opt-in eval-only models (`setup --ceiling`): `S7` ceiling and the `S1` baseline. Never part of
+/// the default install or of `verify_all_artifacts`, because the product never loads them.
+pub const CEILING_ARTIFACTS: &[ArtifactSpec] = &[
+    ArtifactSpec {
+        id: "bge-m3-q8_0",
+        group: "bge-m3",
+        target_rel_path: "models/bge-m3/bge-m3-q8_0.gguf",
+        expected_size_bytes: 634_553_760,
+        expected_sha256: "aa473d51f451a22f0fcf39ba3330c14bed38a385712b1113440f69df4047a173",
+        source: ArtifactSource::RemoteHttps {
+            url: "https://huggingface.co/ggml-org/bge-m3-Q8_0-GGUF/resolve/9eba04c5d75ba5a1595e45de734d36bef4e5cb98/bge-m3-q8_0.gguf",
+        },
     },
-}];
+    ArtifactSpec {
+        id: "qwen3-embedding-4b-q8_0",
+        group: "qwen3-embedding",
+        target_rel_path: "models/qwen3-embedding/Qwen3-Embedding-4B-Q8_0.gguf",
+        expected_size_bytes: 4_279_660_224,
+        expected_sha256: "b60ae5ce2dd6a0b77f82cadf21def1f310a3e10cde380ad0081b07a9d416949d",
+        source: ArtifactSource::RemoteHttps {
+            url: "https://huggingface.co/Qwen/Qwen3-Embedding-4B-GGUF/resolve/f4602530db1d980e16da9d7d3a70294cf5c190be/Qwen3-Embedding-4B-Q8_0.gguf",
+        },
+    },
+];
 
 /// Offline verification of all SHA-256-pinned runtime artifacts.
 pub fn verify_all_artifacts(root_dir: &Path) -> Result<Vec<ArtifactVerification>> {
@@ -329,8 +331,8 @@ mod tests {
 
     #[test]
     fn manifest_entries_have_valid_64_char_sha256_pins() {
-        assert_eq!(PINNED_ARTIFACTS.len(), 11);
-        for spec in PINNED_ARTIFACTS {
+        assert_eq!(PINNED_ARTIFACTS.len(), 10);
+        for spec in PINNED_ARTIFACTS.iter().chain(CEILING_ARTIFACTS) {
             assert_eq!(spec.expected_sha256.len(), 64, "bad sha for {}", spec.id);
             assert!(
                 spec.expected_sha256.chars().all(|c| c.is_ascii_hexdigit()),

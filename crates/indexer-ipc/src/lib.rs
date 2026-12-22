@@ -196,9 +196,19 @@ pub async fn send_request(endpoint: &str, request: &IpcRequest) -> Result<IpcRes
     {
         use std::os::windows::io::AsRawHandle;
         use tokio::net::windows::named_pipe::ClientOptions;
-        let mut client = ClientOptions::new()
-            .open(endpoint)
-            .with_context(|| format!("Failed to connect to Named Pipe {endpoint}"))?;
+        const ERROR_PIPE_BUSY: i32 = 231;
+        // Busy = the server has not opened its next pipe instance yet; the UI's `fast` and
+        // `refined` requests arrive almost together.
+        let mut retries = 50;
+        let mut client = loop {
+            match ClientOptions::new().open(endpoint) {
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && retries > 0 => {
+                    retries -= 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                opened => break opened.with_context(|| format!("Failed to connect to Named Pipe {endpoint}"))?,
+            }
+        };
         if !indexer_os::pipe_server_is_current_user(client.as_raw_handle())? {
             bail!("Named Pipe {endpoint} is served by another user's process; refusing to send");
         }
@@ -404,6 +414,13 @@ mod tests {
 
         let pong = send_request(&endpoint, &IpcRequest::Ping).await.unwrap();
         assert!(matches!(pong, IpcResponse::Pong));
+
+        // The UI sends `fast` and `refined` together; on Windows a second client can hit a busy pipe.
+        let ping = || send_request(&endpoint, &IpcRequest::Ping);
+        let (a, b, c, d) = tokio::join!(ping(), ping(), ping(), ping());
+        for r in [a, b, c, d] {
+            assert!(matches!(r.unwrap(), IpcResponse::Pong));
+        }
 
         let bye = send_request(&endpoint, &IpcRequest::Shutdown).await.unwrap();
         assert!(matches!(bye, IpcResponse::ShuttingDown));
