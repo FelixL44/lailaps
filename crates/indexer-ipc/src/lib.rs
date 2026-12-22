@@ -34,7 +34,6 @@ pub enum IpcRequest {
         #[serde(default)]
         rerank: bool,
         /// Absolute folder paths (subfolders included). A hard filter, unlike the soft time/type priors.
-        /// With an empty `query`, the answer is the newest files in these folders.
         #[serde(default)]
         scope: Vec<String>,
         /// `QueryPriorDto::key`s from an earlier answer that the user switched off.
@@ -91,7 +90,6 @@ pub struct HitReasonDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchHitDto {
     pub abs_path: String,
-    /// For display: the file name, or place and date for a photo inside an Apple Photos library.
     pub filename: String,
     pub score: f32,
     pub badge: String,

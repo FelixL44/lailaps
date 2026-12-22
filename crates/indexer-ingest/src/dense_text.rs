@@ -10,9 +10,8 @@
 //! `content_blake3`: file names/paths stay in BM25F/SQLite, so `mv`/renames never re-embed and
 //! byte-identical copies are embedded once.
 
-use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -124,34 +123,9 @@ struct DenseDoc {
     n_chunks: usize,
 }
 
-/// Vectors of an earlier build, by content hash, so only new content is embedded (FEL-240).
-pub(crate) struct KnownVectors {
-    index: Index,
-    /// `content_blake3` → (first key, number of contiguous keys).
-    keys: HashMap<String, (u64, usize)>,
-}
-
-impl KnownVectors {
-    pub(crate) fn new(index: Index, keys: HashMap<String, (u64, usize)>) -> Self {
-        Self { index, keys }
-    }
-
-    pub(crate) fn get(&self, hash: &str) -> Option<Vec<Vec<f32>>> {
-        let &(first, n) = self.keys.get(hash)?;
-        (first..first + n as u64)
-            .map(|key| {
-                let mut v = vec![0f32; self.index.dimensions()];
-                (self.index.get(key, &mut v).ok()? > 0).then_some(v)
-            })
-            .collect()
-    }
-}
-
 pub struct DenseTextIndex {
     cfg: DenseStageConfig,
-    workspace_root: PathBuf,
-    /// Loaded on first use: an update without new text needs no model at all.
-    embedder: OnceCell<TextEmbedder>,
+    embedder: TextEmbedder,
     index: Index,
     /// usearch key → doc index.
     chunk_doc: Vec<u32>,
@@ -171,24 +145,26 @@ impl DenseTextIndex {
         let t0 = Instant::now();
         let canonical_root = std::fs::canonicalize(corpus_root)
             .with_context(|| format!("Failed to canonicalize {}", corpus_root.display()))?;
-        let x = extract_corpus_docs(&canonical_root, workspace_root, &HashMap::new())?;
-        Self::build_from_outcomes(&x.outcomes, workspace_root, cfg, None, t0)
+        let embedder = TextEmbedder::load(workspace_root, cfg.model, cfg.dims)?;
+        let (outcomes, _blocked) = extract_corpus_docs(&canonical_root, workspace_root)?;
+        Self::build_from_outcomes(&outcomes, embedder, cfg, t0)
     }
 
     /// Embeds already-extracted documents (shared with the hybrid `S4`/`S5` stages).
     pub(crate) fn build_from_outcomes(
         outcomes: &[FileProcessOutcome],
-        workspace_root: &Path,
+        embedder: TextEmbedder,
         cfg: DenseStageConfig,
-        known: Option<&KnownVectors>,
         t0: Instant,
     ) -> Result<Self> {
+
         let mut seen = HashSet::new();
         let mut docs = Vec::new();
         let mut units: Vec<(u32, String)> = Vec::new();
         let mut indexed_files = 0usize;
         for o in outcomes {
             let FileProcessOutcome::Indexed(d) = o else { continue };
+            let d = d.as_ref().clone();
             indexed_files += 1;
             // Dense = text only; text-free photos are left to SigLIP 2 (S4).
             if d.body.trim().is_empty() || !seen.insert(d.content_blake3.clone()) {
@@ -198,20 +174,15 @@ impl DenseTextIndex {
             let doc_idx = docs.len() as u32;
             units.extend(texts.iter().map(|t| (doc_idx, t.clone())));
             docs.push(DenseDoc {
-                abs_path: d.abs_path.clone(),
-                content_blake3: d.content_blake3.clone(),
-                filename: d.filename.clone(),
-                badge: d.badge.clone(),
+                abs_path: d.abs_path,
+                content_blake3: d.content_blake3,
+                filename: d.filename,
+                badge: d.badge,
                 n_chunks: texts.len(),
             });
         }
 
-        let embedder = OnceCell::new();
-        let load = || TextEmbedder::load(workspace_root, cfg.model, cfg.dims);
-        let dims = match known {
-            Some(k) => k.index.dimensions(),
-            None => get_or_load(&embedder, load)?.dims(),
-        };
+        let dims = embedder.dims();
         let index = Index::new(&IndexOptions {
             dimensions: dims,
             metric: MetricKind::Cos,
@@ -222,21 +193,12 @@ impl DenseTextIndex {
 
         let te = Instant::now();
         let mut chunk_doc = Vec::with_capacity(units.len());
-        let mut kept: (u32, Vec<Vec<f32>>) = (u32::MAX, Vec::new());
         for (key, (doc_idx, text)) in units.iter().enumerate() {
             if key % 250 == 0 {
                 tracing::info!("text embeddings: {key}/{} chunks ({} docs)", units.len(), docs.len());
             }
-            let doc: &DenseDoc = &docs[*doc_idx as usize];
-            if kept.0 != *doc_idx {
-                let old = known.and_then(|k| k.get(&doc.content_blake3)).filter(|v| v.len() == doc.n_chunks);
-                kept = (*doc_idx, old.unwrap_or_default());
-            }
-            let nth = chunk_doc.iter().rev().take_while(|d| *d == doc_idx).count();
-            match kept.1.get(nth) {
-                Some(v) => index.add(key as u64, v)?,
-                None => index.add(key as u64, &get_or_load(&embedder, load)?.embed_document(text)?)?,
-            }
+            let v = embedder.embed_document(text)?;
+            index.add(key as u64, &v)?;
             chunk_doc.push(*doc_idx);
         }
         let embed_secs = te.elapsed().as_secs_f64().max(1e-6);
@@ -264,7 +226,7 @@ impl DenseTextIndex {
         };
         tracing::info!(?metrics, stage = cfg.stage_id, "dense index built");
 
-        Ok(Self::assemble(cfg, workspace_root, embedder, index, chunk_doc, docs, metrics))
+        Ok(Self::assemble(cfg, embedder, index, chunk_doc, docs, metrics))
     }
 
     /// Writes vectors (`dense.usearch`) + chunk→doc map and doc metadata (`dense.json`) into `dir`,
@@ -280,6 +242,8 @@ impl DenseTextIndex {
     pub(crate) fn open(dir: &Path, workspace_root: &Path, cfg: DenseStageConfig, key: &IndexKey) -> Result<Self> {
         let (chunk_doc, docs, metrics): (Vec<u32>, Vec<DenseDoc>, DenseBuildMetrics) =
             serde_json::from_slice(&key.read_file(&dir.join("dense.json"))?)?;
+        let embedder = TextEmbedder::load_for_queries(workspace_root, cfg.model, cfg.dims)?;
+        anyhow::ensure!(embedder.dims() == metrics.dims, "dense index dims mismatch");
         let index = Index::new(&IndexOptions {
             dimensions: metrics.dims,
             metric: MetricKind::Cos,
@@ -287,32 +251,12 @@ impl DenseTextIndex {
             ..Default::default()
         })?;
         index.load_from_buffer(&key.read_file(&dir.join("dense.usearch"))?)?;
-        Ok(Self::assemble(cfg, workspace_root, OnceCell::new(), index, chunk_doc, docs, metrics))
-    }
-
-    /// The query embedder, loaded on first use.
-    pub(crate) fn embedder(&self) -> Result<&TextEmbedder> {
-        let e = get_or_load(&self.embedder, || {
-            TextEmbedder::load_for_queries(&self.workspace_root, self.cfg.model, self.cfg.dims)
-        })?;
-        anyhow::ensure!(e.dims() == self.metrics.dims, "dense index dims mismatch");
-        Ok(e)
-    }
-
-    /// Takes over the loaded model of the index this one replaces.
-    pub(crate) fn adopt_embedder(&mut self, old: &mut Self) {
-        self.embedder = std::mem::take(&mut old.embedder);
-    }
-
-    pub(crate) fn into_known_vectors(self) -> KnownVectors {
-        let keys = self.by_hash.into_iter().map(|(h, d)| (h, (self.first_chunk[d as usize], self.docs[d as usize].n_chunks))).collect();
-        KnownVectors::new(self.index, keys)
+        Ok(Self::assemble(cfg, embedder, index, chunk_doc, docs, metrics))
     }
 
     fn assemble(
         cfg: DenseStageConfig,
-        workspace_root: &Path,
-        embedder: OnceCell<TextEmbedder>,
+        embedder: TextEmbedder,
         index: Index,
         chunk_doc: Vec<u32>,
         docs: Vec<DenseDoc>,
@@ -327,7 +271,7 @@ impl DenseTextIndex {
                 Some(first)
             })
             .collect();
-        Self { cfg, workspace_root: workspace_root.to_path_buf(), embedder, index, chunk_doc, docs, by_hash, first_chunk, metrics }
+        Self { cfg, embedder, index, chunk_doc, docs, by_hash, first_chunk, metrics }
     }
 
     pub fn stage_id(&self) -> &'static str {
@@ -356,7 +300,7 @@ impl DenseTextIndex {
         if small.as_ref().is_some_and(Vec::is_empty) {
             return Ok(Vec::new()); // nothing with text in scope: skip the query embedding
         }
-        let q = self.embedder()?.embed_query(query)?;
+        let q = self.embedder.embed_query(query)?;
         // Over-fetch chunks so multi-chunk docs cannot crowd single-chunk docs out of top_k.
         let k = (top_k * 8).max(100).min(self.chunk_doc.len());
         let sims = match allowed {
@@ -435,14 +379,6 @@ pub(crate) fn search_in_scope(
     out.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     out.truncate(k);
     Ok(out)
-}
-
-/// `OnceCell::get_or_try_init`, which is not stable yet.
-pub(crate) fn get_or_load<T>(cell: &OnceCell<T>, load: impl FnOnce() -> Result<T>) -> Result<&T> {
-    if cell.get().is_none() {
-        let _ = cell.set(load()?);
-    }
-    Ok(cell.get().expect("just set"))
 }
 
 /// Texts to embed for one document under the given representation.

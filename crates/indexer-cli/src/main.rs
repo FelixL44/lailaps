@@ -1,5 +1,4 @@
 mod daemon_search;
-mod live_update;
 mod setup;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
@@ -49,19 +48,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Build the persistent local search index over your folders. Run again to update it: only new
-    /// and changed files are read.
+    /// Build the persistent local search index over your folders (re-run to refresh).
     Build {
         /// One or more folders to index (e.g. `~/Documents ~/Pictures`).
-        #[arg(long, num_args = 1.., required_unless_present = "refresh")]
+        #[arg(long, num_args = 1.., required = true)]
         roots: Vec<PathBuf>,
-        /// Read every file again instead of reusing the existing index.
-        #[arg(long)]
-        full: bool,
-        /// Update the existing index over the folders it already has, at background priority (what
-        /// a running daemon does after changes).
-        #[arg(long, conflicts_with_all = ["roots", "full"])]
-        refresh: bool,
     },
     /// Search the local index. Without QUERY: interactive mode (type a hit number to open it).
     Search {
@@ -236,7 +227,7 @@ fn main() -> Result<()> {
                 tracing_subscriber::EnvFilter::new(
                     // ONNX Runtime load chatter and lopdf font-encoding fallbacks (it recovers via
                     // ToUnicode; OCR covers the rest) are harmless; keep the CLI output readable.
-                    "warn,ort=error,lopdf=error,indexer_ingest=info,indexer_pur=info,indexer_core=info,indexer_search=info",
+                    "warn,ort=error,lopdf=error,indexer_ingest=info,indexer_cli=info,indexer_core=info,indexer_search=info",
                 )
             }),
         )
@@ -258,7 +249,7 @@ fn main() -> Result<()> {
 
 async fn async_main(command: Commands, paths: RuntimePaths) -> Result<()> {
     match command {
-        Commands::Build { roots, full, refresh } => run_build_cmd(&paths, &roots, full, refresh),
+        Commands::Build { roots } => run_build_cmd(&paths, &roots),
         Commands::Search { query, top, open, rerank } => run_search_cmd(&paths, query, top, open, rerank).await,
         Commands::Setup { verify_only, ceiling } => {
             if verify_only {
@@ -450,9 +441,6 @@ async fn run_daemon(
         paths.root_dir.clone(),
         IndexKey::derive(&master_key),
     );
-    if !ephemeral_key {
-        live_update::spawn(paths, SEARCH_INDEX_DIR, IndexKey::derive(&master_key), search_jobs.clone());
-    }
     let ep_for_status = endpoint.clone();
     serve_local_ipc(&endpoint, shutdown_tx, shutdown_rx, move |req| {
         let store = Arc::clone(&store);
@@ -1039,25 +1027,10 @@ impl SearchSystem for DenseAdapter {
 
 const SEARCH_INDEX_DIR: &str = "search-v0";
 
-fn run_build_cmd(paths: &RuntimePaths, roots: &[PathBuf], full: bool, refresh: bool) -> Result<()> {
+fn run_build_cmd(paths: &RuntimePaths, roots: &[PathBuf]) -> Result<()> {
     verify_offline_env()?;
     paths.ensure_private_index_dir()?;
-    // Two builds would write the same folder. The OS drops the lock when the process ends.
-    let lock = std::fs::File::create(paths.index_dir.join("build.lock"))?;
-    if lock.try_lock().is_err() {
-        bail!("Another build is already running for this index");
-    }
-    let key = search_index_key()?;
-    let stored_roots;
-    let roots = if refresh {
-        indexer_os::enter_background_indexing_mode()?;
-        stored_roots = HybridIndex::read_roots(&paths.index_dir.join(SEARCH_INDEX_DIR), &key)?;
-        stored_roots.as_slice()
-    } else {
-        roots
-    };
     for r in roots {
-        // Also protects a refresh: a missing folder (unplugged drive) must not empty the index.
         anyhow::ensure!(r.is_dir(), "Not a folder: {}", r.display());
     }
     // Build into a sibling dir and swap at the end, so an aborted build never leaves a half index.
@@ -1071,20 +1044,10 @@ fn run_build_cmd(paths: &RuntimePaths, roots: &[PathBuf], full: bool, refresh: b
     }
     std::fs::create_dir_all(&tmp_dir)?;
     println!("Indexing {} folder(s) – 100 % local; this can take a while for large photo folders …", roots.len());
-    let previous = if full { &tmp_dir } else { &final_dir }; // the empty new folder: nothing to reuse
-    let Some(idx) =
-        HybridIndex::update(previous, roots, &paths.root_dir, HybridMode::PriorsEvent, (&tmp_dir, &key))?
-    else {
-        std::fs::remove_dir_all(&tmp_dir)?;
-        println!("Nothing changed, the index is up to date.");
-        return Ok(());
-    };
+    let key = search_index_key()?;
+    let idx = HybridIndex::build_for_roots(roots, &paths.root_dir, HybridMode::PriorsEvent, Some((&tmp_dir, &key)))?;
     let m = idx.build_metrics().clone();
     drop(idx);
-    // Thumbnails are named by content, so they stay valid.
-    if final_dir.join("thumbs").is_dir() {
-        std::fs::rename(final_dir.join("thumbs"), tmp_dir.join("thumbs"))?;
-    }
     if final_dir.exists() {
         std::fs::rename(&final_dir, &old_dir)?;
     }
@@ -1186,7 +1149,7 @@ async fn search_and_print(
         Some(idx) => idx
             .search_detailed(q, top, SearchOpts::default(), &[])?
             .into_iter()
-            .map(|d| (d.hit.abs_path.clone(), daemon_search::display_name(&d.hit), d.hit.badge, d.snippet))
+            .map(|d| (d.hit.abs_path, d.hit.filename, d.hit.badge, d.snippet))
             .collect(),
         None => {
             let req = IpcRequest::Search {

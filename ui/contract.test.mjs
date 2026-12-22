@@ -48,10 +48,6 @@ sameShape(fxResp.search_results, results);
 // scope is a hard filter: nothing outside the chosen folder
 assert.ok(results.hits.every(h => h.abs_path.startsWith('/Users/familie/Bilder/Fotos/')), 'scope leaked');
 
-// no query, only a folder: its newest files first
-const newest = mock.handle(backend.requests.search({ query: '', requestId: 3, rerank: false, scope: ['/Users/familie/Bilder/Fotos'], disabledPriors: [] })).hits;
-assert.ok(newest.length > 1 && newest.every((h, i) => !i || newest[i - 1].date >= h.date), 'newest first');
-
 // priors are reported and can be switched off
 const summer = mock.handle(backend.requests.search({ query: 'Fotos letzten Sommer', requestId: 2, rerank: false, scope: [], disabledPriors: [] }));
 assert.deepEqual(summer.priors.map(p => p.key), ['kind:photo', 'season:summer:2026']);

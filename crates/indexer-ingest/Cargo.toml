@@ -24,7 +24,6 @@ usearch = "2.26"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
-image = { version = "0.25", default-features = false, features = ["png"] }
 tempfile.workspace = true
 
 [lints]

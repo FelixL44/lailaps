@@ -114,8 +114,7 @@
       const r = score(it, terms, priors, req.disabled_priors, req.rerank);
       if (r) hits.push(toHit(it, r));
     }
-    if (req.query.trim()) hits.sort((a, b) => b.score - a.score);
-    else hits.sort((a, b) => b.date.localeCompare(a.date));
+    hits.sort((a, b) => b.score - a.score);
     const fake = (req.rerank ? 70 : 12) + Math.random() * 22; // what the real stages cost, not this toy
     return {
       type: 'search_results', request_id: req.request_id, stage: req.rerank ? 'refined' : 'fast',
