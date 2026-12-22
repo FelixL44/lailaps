@@ -293,3 +293,32 @@ fn windows_ocr_pdf_pages(path: &Path, pages_1based: &[u32]) -> Result<OcrOutput>
         engine: "windows-data-pdf-ocr".to_string(),
     })
 }
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn indexer_macos_decode_rgb_square(utf8_path: *const libc::c_char, size: u32, out_rgb: *mut u8) -> libc::c_int;
+}
+
+/// OS image decoder fallback (macOS ImageIO: HEIC/HEIF + EXIF orientation) → `size`×`size` RGB8.
+/// Lives next to the OCR adapter because both use the same native imaging stack.
+#[cfg(target_os = "macos")]
+pub fn decode_image_rgb_square(path: &Path, size: u32) -> Result<Vec<u8>> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .with_context(|| format!("Invalid path bytes for {}", path.display()))?;
+    let mut out = vec![0u8; (size * size * 3) as usize];
+    // SAFETY: NUL-terminated path; `out` holds exactly size*size*3 bytes as the C side expects.
+    let rc = unsafe { indexer_macos_decode_rgb_square(c_path.as_ptr(), size, out.as_mut_ptr()) };
+    if rc != 0 {
+        bail!("ImageIO could not decode {}", path.display());
+    }
+    Ok(out)
+}
+
+/// shortcut: no native decoder on Windows yet (WIC would cover HEIC there); non-JPEG/PNG/WebP
+/// photos get no SigLIP vector until FEL-203's Windows pass.
+#[cfg(not(target_os = "macos"))]
+pub fn decode_image_rgb_square(path: &Path, _size: u32) -> Result<Vec<u8>> {
+    bail!("no OS image decoder for {} on this platform", path.display())
+}

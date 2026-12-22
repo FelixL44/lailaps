@@ -7,7 +7,7 @@
 //! Both return `pooler_output` (768d), L2-normalised, so `dot = cosine`.
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{anyhow, Context, Result};
 use image::imageops::FilterType;
@@ -23,8 +23,18 @@ const TEXT_LEN: usize = 64;
 const PAD_ID: i64 = 0;
 const IMAGE_SIZE: u32 = 224;
 
+static ORT_ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
+
+/// ONNX Runtime allows exactly one environment per process; share it across encoders.
+fn ort_env() -> Result<&'static ort::environment::Environment> {
+    if let Some(env) = ORT_ENV.get() {
+        return Ok(env);
+    }
+    let env = ort::init().build().map_err(|e| anyhow!("ort env: {e}"))?;
+    Ok(ORT_ENV.get_or_init(|| env))
+}
+
 pub struct SiglipEncoder {
-    _env: ort::environment::Environment,
     text: Mutex<Session>,
     vision: Option<Mutex<Session>>,
     tokenizer: Tokenizer,
@@ -33,12 +43,12 @@ pub struct SiglipEncoder {
 impl SiglipEncoder {
     pub fn load(workspace_root: &Path, with_vision: bool) -> Result<Self> {
         let dir = workspace_root.join("models/siglip2");
-        let env = ort::init().build().map_err(|e| anyhow!("ort env: {e}"))?;
+        let env = ort_env()?;
         let session = |file: &str| -> Result<Session> {
             let p = dir.join(file);
             anyhow::ensure!(p.is_file(), "Missing {} – run `indexer-pur setup` first", p.display());
             let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
-            Session::builder(&env)
+            Session::builder(env)
                 .map_err(|e| anyhow!("ort builder: {e}"))?
                 .with_intra_threads(threads)
                 .map_err(|e| anyhow!("ort threads: {e}"))?
@@ -57,7 +67,6 @@ impl SiglipEncoder {
             None
         };
         Ok(Self {
-            _env: env,
             text: Mutex::new(text),
             vision,
             tokenizer,
@@ -89,15 +98,18 @@ impl SiglipEncoder {
             .vision
             .as_ref()
             .ok_or_else(|| anyhow!("SigLIP loaded without vision tower"))?;
-        // shortcut: `image` crate has no HEIC decoder; HEIC photos get no visual vector until we
-        // add an OS decoder (ImageIO / WIC) behind the OcrEngine-style adapter.
-        let img = image::open(path)
-            .with_context(|| format!("decode {}", path.display()))?
-            .resize_exact(IMAGE_SIZE, IMAGE_SIZE, FilterType::Triangle)
-            .to_rgb8();
+        // `image` crate first (deterministic across OSes); ImageIO fallback for HEIC/HEIF etc.
+        let rgb: Vec<u8> = match image::open(path) {
+            Ok(img) => img
+                .resize_exact(IMAGE_SIZE, IMAGE_SIZE, FilterType::Triangle)
+                .to_rgb8()
+                .into_raw(),
+            Err(_) => indexer_os::decode_image_rgb_square(path, IMAGE_SIZE)
+                .with_context(|| format!("decode {}", path.display()))?,
+        };
         let plane = (IMAGE_SIZE * IMAGE_SIZE) as usize;
         let mut chw = vec![0f32; 3 * plane];
-        for (i, px) in img.pixels().enumerate() {
+        for (i, px) in rgb.chunks_exact(3).enumerate() {
             for c in 0..3 {
                 // rescale 1/255, normalise mean 0.5 / std 0.5 → [-1, 1]
                 chw[c * plane + i] = f32::from(px[c]) / 127.5 - 1.0;
@@ -139,5 +151,23 @@ mod tests {
         let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
         assert_eq!(img.len(), SIGLIP_DIMS);
         assert!(dot(&img, &dog) > dot(&img, &beach), "dog {} vs beach {}", dot(&img, &dog), dot(&img, &beach));
+
+        // HEIC (iPhone default) goes through the ImageIO fallback and must land on ~the same vector.
+        #[cfg(target_os = "macos")]
+        {
+            let td = tempfile::tempdir().unwrap();
+            let heic = td.path().join("dog.heic");
+            let ok = std::process::Command::new("sips")
+                .args(["-s", "format", "heic"])
+                .arg(&photo)
+                .arg("--out")
+                .arg(&heic)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if ok {
+                let v = enc.embed_image(&heic).unwrap();
+                assert!(dot(&img, &v) > 0.9, "heic vs jpeg cosine {}", dot(&img, &v));
+            }
+        }
     }
 }

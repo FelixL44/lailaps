@@ -157,3 +157,46 @@ void indexer_macos_free_cstring(char *ptr) {
         free(ptr);
     }
 }
+
+/// Decodes any ImageIO-readable image (incl. HEIC/HEIF), applies the EXIF orientation and
+/// stretches it to `size`×`size` RGB (row-major, 3 bytes/px) into `out_rgb`. Returns 0 on success.
+int indexer_macos_decode_rgb_square(const char *utf8_path, uint32_t size, uint8_t *out_rgb) {
+    if (!utf8_path || !out_rgb || size == 0) return -1;
+    @autoreleasepool {
+        NSString *nsPath = [NSString stringWithUTF8String:utf8_path];
+        if (!nsPath) return -1;
+        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:nsPath], NULL);
+        if (!src) return -1;
+        NSDictionary *opts = @{
+            (__bridge id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+            (__bridge id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+            (__bridge id)kCGImageSourceThumbnailMaxPixelSize: @(size * 2),
+        };
+        CGImageRef img = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+        CFRelease(src);
+        if (!img) return -1;
+
+        uint8_t *rgba = (uint8_t *)calloc((size_t)size * size * 4, 1);
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef ctx = CGBitmapContextCreate(rgba, size, size, 8, (size_t)size * 4, cs,
+                                                 kCGImageAlphaNoneSkipLast | kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(cs);
+        if (!ctx || !rgba) {
+            if (ctx) CGContextRelease(ctx);
+            free(rgba);
+            CGImageRelease(img);
+            return -1;
+        }
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, size, size), img);
+        CGContextRelease(ctx);
+        CGImageRelease(img);
+        for (size_t i = 0; i < (size_t)size * size; i++) {
+            out_rgb[i * 3 + 0] = rgba[i * 4 + 0];
+            out_rgb[i * 3 + 1] = rgba[i * 4 + 1];
+            out_rgb[i * 3 + 2] = rgba[i * 4 + 2];
+        }
+        free(rgba);
+        return 0;
+    }
+}
