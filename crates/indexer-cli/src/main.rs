@@ -1149,7 +1149,7 @@ async fn search_and_print(
         Some(idx) => idx
             .search_detailed(q, top, SearchOpts::default(), &[])?
             .into_iter()
-            .map(|d| (d.hit.abs_path, d.hit.filename, d.hit.badge, d.snippet))
+            .map(|d| (d.hit.abs_path.clone(), daemon_search::display_name(&d.hit), d.hit.badge, d.snippet))
             .collect(),
         None => {
             let req = IpcRequest::Search {

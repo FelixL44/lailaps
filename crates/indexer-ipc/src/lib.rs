@@ -91,6 +91,7 @@ pub struct HitReasonDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchHitDto {
     pub abs_path: String,
+    /// For display: the file name, or place and date for a photo inside an Apple Photos library.
     pub filename: String,
     pub score: f32,
     pub badge: String,

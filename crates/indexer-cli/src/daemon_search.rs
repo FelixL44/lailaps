@@ -11,6 +11,7 @@ use indexer_core::IndexKey;
 use indexer_ingest::{DetailedHit, HybridIndex, SearchOpts};
 use indexer_ipc::{FolderDto, HitModality, HitReasonDto, IpcResponse, QueryPriorDto, ReasonKind, SearchHitDto, SearchStage};
 use indexer_search::priors::{QueryModality, Season, TimeHint};
+use indexer_search::SearchResultHit;
 use tokio::sync::oneshot;
 
 /// Cross-encoder depth of the refined stage; same as `indexer-pur search --rerank auto`.
@@ -240,7 +241,7 @@ fn hit_dto(d: DetailedHit, thumbs: Option<&Thumbs>) -> SearchHitDto {
     SearchHitDto {
         modality,
         abs_path: d.hit.abs_path.to_string_lossy().into_owned(),
-        filename: d.hit.filename,
+        filename: display_name(&d.hit),
         score: d.hit.score,
         badge: d.hit.badge,
         snippet: d.snippet,
@@ -285,6 +286,35 @@ fn modality_of(filename: &str) -> HitModality {
 
 const MONTHS: [&str; 12] = ["Jan", "Feb", "März", "Apr", "Mai", "Juni", "Juli", "Aug", "Sep", "Okt", "Nov", "Dez"];
 
+/// Files inside an Apple Photos library are named by UUID, which tells nobody anything: show place
+/// and capture date from the badge instead ("Ko Samui · 29. Dez 2023"). Other files keep their name.
+pub fn display_name(hit: &SearchResultHit) -> String {
+    let in_library = hit.abs_path.ancestors().any(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("photoslibrary")));
+    if !in_library {
+        return hit.filename.clone();
+    }
+    let mut parts = hit.badge.split(" · ");
+    let kind = match parts.next() {
+        Some("Foto") => "Foto",
+        Some(k) if k.starts_with("Dok-Foto") => "Foto mit Text",
+        Some("MOV" | "MP4" | "M4V") => return "Video".into(),
+        _ => return hit.filename.clone(),
+    };
+    let about: Vec<String> = parts
+        .map(|p| match (p.get(0..4), p.get(5..7).and_then(|m| m.parse::<usize>().ok()), p.get(8..10)) {
+            (Some(y), Some(m @ 1..=12), Some(d)) if p.len() == 10 => {
+                format!("{}. {} {y}", d.trim_start_matches('0'), MONTHS[m - 1])
+            }
+            _ => p.split(',').next().unwrap_or(p).to_string(), // town without region and country
+        })
+        .collect();
+    match (about.is_empty(), kind) {
+        (true, _) => kind.into(),
+        (false, "Foto") => about.join(" · "),
+        (false, _) => format!("{kind} · {}", about.join(" · ")),
+    }
+}
+
 fn month_year(date: &str) -> String {
     match (date.get(0..4), date.get(5..7).and_then(|m| m.parse::<usize>().ok())) {
         (Some(y), Some(m @ 1..=12)) => format!("{} {y}", MONTHS[m - 1]),
@@ -300,7 +330,6 @@ fn capitalize(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use indexer_search::SearchResultHit;
 
     #[test]
     fn hit_and_prior_mapping() {
@@ -329,6 +358,27 @@ mod tests {
         let chips: Vec<_> = chips.iter().map(|c| (c.key.as_str(), c.label.as_str())).collect();
         assert_eq!(chips, [("kind:photo", "Typ: Foto"), ("time", "Zeit: Sommer 2026")]);
         assert!(prior_chips(QueryModality::Unknown, TimeHint::default()).is_empty());
+    }
+
+    #[test]
+    fn photo_library_hits_get_a_readable_name() {
+        let name = |path: &str, badge: &str| {
+            display_name(&SearchResultHit {
+                abs_path: path.into(),
+                content_blake3: "h".into(),
+                filename: "C366-B8.heic".into(),
+                score: 1.0,
+                badge: badge.into(),
+            })
+        };
+        let lib = "/x/Photos Library.photoslibrary/originals/C/C366-B8.heic";
+        assert_eq!(name(lib, "Foto · Ko Samui, Surat Thani, Thailand · 2023-12-29"), "Ko Samui · 29. Dez 2023");
+        assert_eq!(name(lib, "Foto · 2022-01-03"), "3. Jan 2022");
+        assert_eq!(name(lib, "Foto"), "Foto");
+        assert_eq!(name(lib, "Dok-Foto · 2022-03-14"), "Foto mit Text · 14. März 2022");
+        assert_eq!(name(lib, "Dok-Foto (OCR)"), "Foto mit Text");
+        assert_eq!(name(lib, "MOV · nur Name"), "Video");
+        assert_eq!(name("/x/Fotos/C366-B8.heic", "Foto · 2022-01-03"), "C366-B8.heic", "only inside a library");
     }
 
     #[test]

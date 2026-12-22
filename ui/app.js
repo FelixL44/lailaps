@@ -134,7 +134,7 @@
   }
   const thumb = h => h.thumbnail_path ? B.thumbUrl(h.thumbnail_path) : '';
   const icon = h => h.modality === 'photo' && h.thumbnail_path ? `<img src="${thumb(h)}" alt="">`
-    : `<div class="doc-ico"><b style="background:${TAG_COLOR[h.modality] || TAG_COLOR.other}">${esc(ext(h.filename))}</b></div>`;
+    : `<div class="doc-ico"><b style="background:${TAG_COLOR[h.modality] || TAG_COLOR.other}">${esc(ext(h.abs_path))}</b></div>`;
   const hotkey = n => (S.pins.has(S.nav[n].abs_path) ? PIN_SVG : '') + (n < 9 ? '⌘' + (n + 1) : '');
 
   function rowHtml(h, n, words) {
