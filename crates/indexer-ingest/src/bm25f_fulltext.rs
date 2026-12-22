@@ -40,7 +40,7 @@ use crate::parsers::{
 };
 use crate::secret_guard::{
     classify_secret_path, is_excluded_binary_artifact, scan_text_for_secrets,
-    should_prune_directory,
+    read_dir_or_warn, should_prune_directory,
 };
 
 /// Minimum recognized OCR word count to dual-index a photo into the text/BM25F index (`PLAN.md` §3.2).
@@ -620,7 +620,7 @@ pub(crate) fn extract_corpus_docs(
     let mut stack = vec![canonical_root.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else {
+        let Some(rd) = read_dir_or_warn(&dir) else {
             continue;
         };
         let mut children: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();

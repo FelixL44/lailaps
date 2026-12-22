@@ -21,7 +21,7 @@ use crate::parsers::{
 };
 use crate::secret_guard::{
     classify_secret_path, is_excluded_binary_artifact, scan_text_for_secrets,
-    should_prune_directory,
+    read_dir_or_warn, should_prune_directory,
 };
 
 #[derive(Debug, Clone)]
@@ -154,7 +154,7 @@ pub fn run_pass1_crawl(
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             break;
         }
-        let Ok(rd) = std::fs::read_dir(&dir) else {
+        let Some(rd) = read_dir_or_warn(&dir) else {
             continue;
         };
         let mut children: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
@@ -817,6 +817,31 @@ mod tests {
                 origin_domain: is_stub.then(|| "icloud.example.com".into()),
             })
         }
+    }
+
+    #[test]
+    fn photos_library_indexes_only_local_originals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("X.photoslibrary");
+        for d in ["originals/A", "originals/B", "resources/derivatives/A", "database"] {
+            std::fs::create_dir_all(lib.join(d)).unwrap();
+        }
+        std::fs::write(lib.join("originals/A/IMG.jpg"), b"original").unwrap();
+        std::fs::write(lib.join("originals/B/ICLOUD.jpg"), b"evicted").unwrap();
+        std::fs::write(lib.join("resources/derivatives/A/IMG_1_105_c.jpeg"), b"preview").unwrap();
+        std::fs::write(lib.join("database/Photos.sqlite"), b"db").unwrap();
+        let stub = std::fs::canonicalize(lib.join("originals/B/ICLOUD.jpg")).unwrap();
+
+        let store = EncryptedStore::open(
+            &tmp.path().join("idx/test.db"),
+            &DbMasterKey::generate_random().unwrap(),
+        )
+        .unwrap();
+        let prov = MockCloudStubProvenance { stub_paths: HashSet::from([stub]) };
+        let p1 = run_pass1_crawl(&store, &prov, &IngestionConfig::new(vec![lib]), None).unwrap();
+        assert_eq!(p1.pruned_directories, 2, "resources/ and database/");
+        assert_eq!(p1.indexed_local_files, 1, "only originals/A/IMG.jpg");
+        assert_eq!(p1.cloud_stubs_metadata_only, 1, "iCloud original: metadata only, never opened");
     }
 
     #[test]
