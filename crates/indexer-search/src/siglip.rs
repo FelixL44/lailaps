@@ -11,6 +11,7 @@ use std::sync::{Mutex, OnceLock};
 
 use anyhow::{anyhow, Context, Result};
 use image::imageops::FilterType;
+use image::{DynamicImage, ImageDecoder, ImageReader};
 use ort::session::Session;
 use ort::value::Tensor;
 use tokenizers::Tokenizer;
@@ -83,10 +84,12 @@ impl SiglipEncoder {
     }
 
     pub fn embed_text(&self, query: &str) -> Result<Vec<f32>> {
+        // The caption prefix keeps non-English queries on photos: bare German ones drift to German
+        // screenshots (49 vs. 26 of 120 top-10 hits on a real library).
         // SigLIP 2 text preprocessing: lowercase, Gemma tokenizer (+<eos>), pad to 64.
         let enc = self
             .tokenizer
-            .encode(query.to_lowercase(), true)
+            .encode(format!("a photo of {}", query.to_lowercase()), true)
             .map_err(|e| anyhow!("siglip tokenize: {e}"))?;
         let mut ids: Vec<i64> = enc.get_ids().iter().map(|&i| i64::from(i)).collect();
         ids.truncate(TEXT_LEN);
@@ -103,7 +106,7 @@ impl SiglipEncoder {
             .as_ref()
             .ok_or_else(|| anyhow!("SigLIP loaded without vision tower"))?;
         // `image` crate first (deterministic across OSes); ImageIO fallback for HEIC/HEIF etc.
-        let rgb: Vec<u8> = match image::open(path) {
+        let rgb: Vec<u8> = match open_upright(path) {
             Ok(img) => img
                 .resize_exact(IMAGE_SIZE, IMAGE_SIZE, FilterType::Triangle)
                 .to_rgb8()
@@ -126,6 +129,15 @@ impl SiglipEncoder {
     }
 }
 
+/// `image::open` plus the EXIF rotation, which it ignores (phones store portrait shots sideways).
+pub(crate) fn open_upright(path: &Path) -> image::ImageResult<DynamicImage> {
+    let mut decoder = ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let mut img = DynamicImage::from_decoder(decoder)?;
+    img.apply_orientation(orientation);
+    Ok(img)
+}
+
 fn pooled(v: &ort::value::DynValue) -> Result<Vec<f32>> {
     let (_, data) = v.try_extract_tensor::<f32>()?;
     anyhow::ensure!(data.len() >= SIGLIP_DIMS, "unexpected pooler_output size {}", data.len());
@@ -138,6 +150,20 @@ fn pooled(v: &ort::value::DynValue) -> Result<Vec<f32>> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn exif_rotation_is_applied() {
+        use image::ImageEncoder;
+        let p = tempfile::tempdir().unwrap();
+        let p = p.path().join("portrait.jpg");
+        // Little-endian TIFF with one tag: Orientation (0x0112) = 6, "rotate 90° clockwise".
+        let exif = [b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0".as_slice()].concat();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new(std::fs::File::create(&p).unwrap());
+        enc.set_exif_metadata(exif).unwrap();
+        enc.write_image(&[128; 40 * 20 * 3], 40, 20, image::ExtendedColorType::Rgb8).unwrap();
+        let img = open_upright(&p).unwrap();
+        assert_eq!((img.width(), img.height()), (20, 40));
+    }
 
     /// Real-model check on a synthetic public-corpus photo (skipped without `setup` + corpus).
     #[test]
