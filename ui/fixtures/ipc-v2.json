@@ -33,7 +33,7 @@
             { "kind": "image_content", "label": "Bildinhalt" },
             { "kind": "place", "label": "Ort Bariloche" }
           ],
-          "thumbnail_path": "/Users/familie/Library/Caches/indexer-pur/thumbs/3f9a.jpg"
+          "thumbnail_path": "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ"
         },
         {
           "abs_path": "/Users/familie/Dokumente/Uni/Mexiko/Studienbescheinigung_UdeG_2024.pdf",

@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use indexer_core::IndexKey;
 use indexer_os::current_memory_footprint_bytes;
 use indexer_search::priors::{
     parse_modality, parse_time, query_place_candidates, time_agreement, QueryModality, TimeHint,
@@ -31,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 
 use crate::bm25f_fulltext::{extract_corpus_docs, B3FulltextIndex, ExtractedB3Doc, FileProcessOutcome};
-use crate::dense_text::{scope_keys, search_in_scope, DenseStageConfig, DenseTextIndex};
+use crate::dense_text::{scope_keys, search_in_scope, usearch_bytes, DenseStageConfig, DenseTextIndex};
 
 const CHANNEL_DEPTH: usize = 50;
 const RRF_K: f32 = 60.0;
@@ -235,13 +236,14 @@ impl HybridIndex {
         Self::build_for_roots(&[corpus_root.to_path_buf()], workspace_root, mode, None)
     }
 
-    /// Builds over several roots. With `persist_dir`, every component is written there so
-    /// [`HybridIndex::open`] can serve searches without re-indexing.
+    /// Builds over several roots. With `persist`, every component is written into that folder,
+    /// sealed with the index key (FEL-226), so [`HybridIndex::open`] can serve searches without
+    /// re-indexing.
     pub fn build_for_roots(
         roots: &[PathBuf],
         workspace_root: &Path,
         mode: HybridMode,
-        persist_dir: Option<&Path>,
+        persist: Option<(&Path, &IndexKey)>,
     ) -> Result<Self> {
         let t0 = Instant::now();
         let mut outcomes = Vec::new();
@@ -293,8 +295,9 @@ impl HybridIndex {
         let dense_cfg = mode.dense_config();
         let embedder = TextEmbedder::load(workspace_root, dense_cfg.model, dense_cfg.dims)?;
         let dense = DenseTextIndex::build_from_outcomes(&outcomes, embedder, dense_cfg, Instant::now())?;
-        let b3_dir = persist_dir.map(|d| d.join("b3"));
-        let b3 = B3FulltextIndex::build_from_outcomes(outcomes, blocked, b3_dir.as_deref(), Instant::now())?;
+        let b3_file = persist.map(|(d, k)| (d.join(B3_FILE), k));
+        let b3_persist = b3_file.as_ref().map(|(f, k)| (f.as_path(), *k));
+        let b3 = B3FulltextIndex::build_from_outcomes(outcomes, blocked, b3_persist, Instant::now())?;
 
         let mut siglip = SiglipEncoder::load(workspace_root, true)?;
         let photo_index = Index::new(&IndexOptions {
@@ -343,12 +346,12 @@ impl HybridIndex {
         };
         tracing::info!(?metrics, stage = mode.stage_id(), "hybrid index built");
 
-        if let Some(dir) = persist_dir {
-            dense.save(dir)?;
-            photo_index.save(&dir.join("photos.usearch").to_string_lossy())?;
+        if let Some((dir, key)) = persist {
+            dense.save(dir, key)?;
+            key.write_file(&dir.join("photos.usearch"), &usearch_bytes(&photo_index)?)?;
             let state = (mode, &photo_keys, &meta, &metrics);
-            std::fs::write(dir.join("hybrid.json"), serde_json::to_vec(&state)?)?;
-            std::fs::write(dir.join(ROOTS_FILE), serde_json::to_vec(&canonical_roots)?)?;
+            key.write_file(&dir.join("hybrid.json"), &serde_json::to_vec(&state)?)?;
+            key.write_file(&dir.join(ROOTS_FILE), &serde_json::to_vec(&canonical_roots)?)?;
         }
 
         Ok(Self {
@@ -368,15 +371,24 @@ impl HybridIndex {
         })
     }
 
-    /// Opens an index written by `build_for_roots(.., Some(dir))` with the public-dev calibration.
-    pub fn open(dir: &Path, workspace_root: &Path) -> Result<Self> {
+    /// Opens an index written by `build_for_roots(.., Some((dir, key)))` with the public-dev
+    /// calibration. Everything is decrypted into RAM; nothing plaintext is written.
+    pub fn open(dir: &Path, workspace_root: &Path, key: &IndexKey) -> Result<Self> {
+        // A pre-FEL-226 index (plaintext `b3/` folder) is useless without a rebuild and leaks paths
+        // and text, so it goes now rather than at the next `build`.
+        if dir.join("b3").is_dir() {
+            std::fs::remove_dir_all(dir)?;
+            anyhow::bail!("Unencrypted search index from before FEL-226 deleted – run `indexer-pur build` again");
+        }
+        anyhow::ensure!(
+            dir.join("hybrid.json").is_file(),
+            "No search index in {} – run `indexer-pur build` first",
+            dir.display()
+        );
         let (mode, photo_keys, meta, metrics): (HybridMode, Vec<String>, HashMap<String, DocMeta>, HybridBuildMetrics) =
-            serde_json::from_slice(
-                &std::fs::read(dir.join("hybrid.json"))
-                    .with_context(|| format!("No search index in {} – run `indexer-pur build` first", dir.display()))?,
-            )?;
-        let b3 = B3FulltextIndex::open(&dir.join("b3"))?;
-        let dense = DenseTextIndex::open(dir, workspace_root, mode.dense_config())?;
+            serde_json::from_slice(&key.read_file(&dir.join("hybrid.json"))?)?;
+        let b3 = B3FulltextIndex::open(&dir.join(B3_FILE), key)?;
+        let dense = DenseTextIndex::open(dir, workspace_root, mode.dense_config(), key)?;
         let siglip = SiglipEncoder::load(workspace_root, false)?;
         let photo_index = Index::new(&IndexOptions {
             dimensions: indexer_search::SIGLIP_DIMS,
@@ -385,14 +397,9 @@ impl HybridIndex {
             ..Default::default()
         })?;
         if !photo_keys.is_empty() {
-            photo_index.view(&dir.join("photos.usearch").to_string_lossy())?;
+            photo_index.load_from_buffer(&key.read_file(&dir.join("photos.usearch"))?)?;
         }
-        // Indexes built before FEL-230 have no roots file; the folder table then starts at the
-        // deepest folder all files share.
-        let roots: Vec<PathBuf> = match std::fs::read(dir.join(ROOTS_FILE)) {
-            Ok(b) => serde_json::from_slice(&b)?,
-            Err(_) => Vec::new(),
-        };
+        let roots: Vec<PathBuf> = serde_json::from_slice(&key.read_file(&dir.join(ROOTS_FILE))?)?;
         Ok(Self {
             mode,
             b3,
@@ -711,6 +718,8 @@ impl HybridIndex {
 }
 
 const ROOTS_FILE: &str = "roots.json";
+/// The B3 Tantivy index as one sealed bundle (see `B3FulltextIndex::open`).
+const B3_FILE: &str = "b3.tantivy";
 
 fn key_map(keys: &[String]) -> HashMap<String, u64> {
     keys.iter().enumerate().map(|(i, h)| (h.clone(), i as u64)).collect()
@@ -1009,17 +1018,18 @@ mod tests {
         std::fs::write(corpus.path().join("miete.txt"), "Mietvertrag Wohnung Lissabon, Kaution 1200 Euro").unwrap();
         std::fs::write(corpus.path().join("rezept.txt"), "Apfelkuchen mit Zimt und Streuseln backen").unwrap();
         let store = tempfile::tempdir().unwrap();
+        let key = IndexKey::ephemeral().unwrap();
 
         let built = HybridIndex::build_for_roots(
             &[corpus.path().to_path_buf()],
             &ws,
             HybridMode::PriorsEvent,
-            Some(store.path()),
+            Some((store.path(), &key)),
         )
         .unwrap();
         let mut built = built;
         built.calibration = Some(Calibration::public_default());
-        let reopened = HybridIndex::open(store.path(), &ws).unwrap();
+        let reopened = HybridIndex::open(store.path(), &ws, &key).unwrap();
 
         let names = |idx: &HybridIndex| -> Vec<String> {
             idx.search("lease contract Lisbon flat", 2).unwrap().into_iter().map(|h| h.filename).collect()
@@ -1130,9 +1140,14 @@ mod tests {
         // Byte-identical copy in both folders: the hit must show the copy inside the scope.
         std::fs::write(klein.join("kopie.txt"), "Apfelkuchen Rezept Nummer 7: Äpfel, Zimt, Streusel, backen bei 180 Grad").unwrap();
         let store = tempfile::tempdir().unwrap();
-        let mut idx =
-            HybridIndex::build_for_roots(&[corpus.path().to_path_buf()], &ws, HybridMode::PriorsEvent, Some(store.path()))
-                .unwrap();
+        let key = IndexKey::ephemeral().unwrap();
+        let mut idx = HybridIndex::build_for_roots(
+            &[corpus.path().to_path_buf()],
+            &ws,
+            HybridMode::PriorsEvent,
+            Some((store.path(), &key)),
+        )
+        .unwrap();
         idx.calibration = Some(Calibration::public_default());
         let klein = std::fs::canonicalize(&klein).unwrap();
         let opts = SearchOpts { rerank: false, ..SearchOpts::default() };
@@ -1147,7 +1162,7 @@ mod tests {
         let unscoped = idx.search_detailed("Apfelkuchen backen", 50, opts, &[]).unwrap();
         assert!(!unscoped.iter().take(10).any(|h| h.hit.filename == "oma.txt"), "test premise: oma.txt only wins inside the scope");
 
-        let reopened = HybridIndex::open(store.path(), &ws).unwrap();
+        let reopened = HybridIndex::open(store.path(), &ws, &key).unwrap();
         let listed = reopened.list_folders("kle", 5);
         assert_eq!(listed, [(klein.to_string_lossy().into_owned(), 3)]);
     }

@@ -24,7 +24,8 @@
     requests,
     search: opts => call(requests.search(opts)),
     listFolders: (prefix, limit) => call(requests.listFolders(prefix, limit)),
-    thumbUrl: p => p.startsWith('mock-thumb:') ? root.IndexerMock.thumbUrl(p.slice(11)) : tauri.core.convertFileSrc(p),
+    // The daemon sends thumbnails inline (its cache on disk is encrypted, FEL-226); anything else is dropped.
+    thumbUrl: p => p.startsWith('mock-thumb:') ? root.IndexerMock.thumbUrl(p.slice(11)) : p.startsWith('data:image/') ? p : '',
     open: path => tauri ? tauri.core.invoke('open_path', { path }) : Promise.resolve(),
     reveal: path => tauri ? tauri.core.invoke('reveal_path', { path }) : Promise.resolve(),
   };

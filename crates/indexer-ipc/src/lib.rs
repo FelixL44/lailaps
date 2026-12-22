@@ -101,7 +101,8 @@ pub struct SearchHitDto {
     pub date: Option<String>,
     #[serde(default)]
     pub reasons: Vec<HitReasonDto>,
-    /// Local path of a cached thumbnail; never a URL.
+    /// The thumbnail inline as a `data:image/jpeg;base64,…` URL, decrypted from the sealed cache
+    /// (FEL-226); never a file path or a remote URL. The field name predates the encryption.
     #[serde(default)]
     pub thumbnail_path: Option<String>,
 }

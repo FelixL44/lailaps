@@ -20,7 +20,7 @@ pub use geocoder::{
 };
 pub use siglip::{SiglipEncoder, SIGLIP_DIMS};
 pub use os_search::{OsSearchBaseline, OsSearchMode};
-pub use thumbs::write_thumbnail;
+pub use thumbs::thumbnail_jpeg;
 pub use stopwords::{
     ascii_fold_lowercase, clean_query_tokens, is_stopword, split_identifier_and_ascii_fold,
 };

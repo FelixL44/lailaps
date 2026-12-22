@@ -5,6 +5,7 @@
 //! and a `SQLCipher`-encrypted metadata/chunk store.
 
 pub mod artifacts;
+pub mod index_crypto;
 pub mod offline;
 pub mod paths;
 pub mod storage;
@@ -13,6 +14,7 @@ pub use artifacts::{
     unpack_bundled_gzip_artifact, verify_all_artifacts, verify_file_sha256, ArtifactSource,
     ArtifactSpec, ArtifactStatus, ArtifactVerification, CEILING_ARTIFACTS, PINNED_ARTIFACTS,
 };
+pub use index_crypto::IndexKey;
 pub use offline::{enforce_offline_runtime, verify_offline_env, OfflineRuntimeReport};
 pub use paths::RuntimePaths;
 pub use storage::{

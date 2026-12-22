@@ -3,9 +3,11 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
+use base64::Engine as _;
+use indexer_core::IndexKey;
 use indexer_ingest::{DetailedHit, HybridIndex, SearchOpts};
 use indexer_ipc::{FolderDto, HitModality, HitReasonDto, IpcResponse, QueryPriorDto, ReasonKind, SearchHitDto, SearchStage};
 use indexer_search::priors::{QueryModality, Season, TimeHint};
@@ -17,6 +19,9 @@ const RERANK_DEPTH: usize = 5;
 const MAX_LIMIT: usize = 100;
 /// Edge of the square JPEG thumbnails (photo strip + preview column).
 const THUMB_SIZE: u32 = 384;
+/// Thumbnails travel inline as `data:` URLs (~40 KB each); this cap keeps an answer far below the
+/// 4 MiB IPC frame even at `MAX_LIMIT` photo hits. The UI shows 14.
+const MAX_THUMBS: usize = 24;
 
 pub struct SearchJob {
     pub query: String,
@@ -38,12 +43,13 @@ pub enum Job {
 /// Starts the search thread. The index owns llama.cpp/ONNX sessions, so it stays on this one
 /// thread; jobs queue up, and a job overtaken by a newer `request_id` in the queue is skipped
 /// (the user has typed on). A running search is not interrupted.
-pub fn spawn_search_worker(index_dir: PathBuf, workspace_root: PathBuf) -> mpsc::Sender<Job> {
+pub fn spawn_search_worker(index_dir: PathBuf, workspace_root: PathBuf, key: IndexKey) -> mpsc::Sender<Job> {
     let (tx, rx) = mpsc::channel::<Job>();
-    let thumbs = Thumbs::spawn(index_dir.join("thumbs"));
+    let key = Arc::new(key);
+    let thumbs = Thumbs::spawn(index_dir.join("thumbs"), Arc::clone(&key));
     std::thread::spawn(move || {
         let t = Instant::now();
-        let loaded = open_warm(&index_dir, &workspace_root);
+        let loaded = open_warm(&index_dir, &workspace_root, &key);
         match &loaded {
             Ok((_, rerank)) => tracing::info!(rerank, "search index warm in {} ms", t.elapsed().as_millis()),
             Err(e) => tracing::warn!("search unavailable: {e:#}"),
@@ -93,14 +99,14 @@ pub fn spawn_search_worker(index_dir: PathBuf, workspace_root: PathBuf) -> mpsc:
 }
 
 /// Opens the persisted index and switches on the routed `S6` reranker when the index supports it.
-fn open_warm(index_dir: &Path, workspace_root: &Path) -> anyhow::Result<(HybridIndex, bool)> {
-    let mut idx = HybridIndex::open(index_dir, workspace_root)?;
+fn open_warm(index_dir: &Path, workspace_root: &Path, key: &IndexKey) -> anyhow::Result<(HybridIndex, bool)> {
+    let mut idx = HybridIndex::open(index_dir, workspace_root, key)?;
     let rerank = match idx.enable_rerank(workspace_root, RERANK_DEPTH, true) {
         Ok(()) => true,
         Err(e) => {
             tracing::warn!("refined stage off, instant stage only: {e:#}");
             // enable_rerank may have switched the mode before failing to load the model
-            idx = HybridIndex::open(index_dir, workspace_root)?;
+            idx = HybridIndex::open(index_dir, workspace_root, key)?;
             false
         }
     };
@@ -117,21 +123,31 @@ fn error(message: &str) -> IpcResponse {
 }
 
 /// Thumbnail cache next to the index (same `0700` folder and backup exclusion), keyed by content
-/// hash so renames keep their thumbnail and no path leaks into a file name. A separate thread
-/// fills it after the answer is sent, so a search never waits for image decoding: a photo gets
-/// its thumbnail from the next answer on (usually the refined stage ~250 ms later).
+/// hash so renames keep their thumbnail and no path leaks into a file name. Each thumbnail is
+/// sealed with the index key (FEL-226) and reaches the UI as a `data:` URL, never as a plaintext
+/// file. A separate thread fills the cache after the answer is sent, so a search never waits for
+/// image decoding: a photo gets its thumbnail from the next answer on (usually the refined stage
+/// ~250 ms later).
 struct Thumbs {
     dir: PathBuf,
+    key: Arc<IndexKey>,
     todo: mpsc::Sender<(PathBuf, PathBuf)>,
 }
 
 impl Thumbs {
-    fn spawn(dir: PathBuf) -> Self {
+    fn spawn(dir: PathBuf, key: Arc<IndexKey>) -> Self {
         let (todo, rx) = mpsc::channel::<(PathBuf, PathBuf)>();
         let worker_dir = dir.clone();
+        let worker_key = Arc::clone(&key);
         std::thread::spawn(move || {
             if let Err(e) = std::fs::create_dir_all(&worker_dir) {
                 return tracing::warn!("thumbnails off: {e:#}");
+            }
+            // Plaintext JPEGs from before FEL-226.
+            for e in std::fs::read_dir(&worker_dir).into_iter().flatten().flatten() {
+                if e.path().extension().is_some_and(|x| x == "jpg" || x == "tmp") {
+                    let _ = std::fs::remove_file(e.path());
+                }
             }
             let prov = indexer_os::default_provenance_reader();
             let mut failed = HashSet::new();
@@ -141,22 +157,26 @@ impl Thumbs {
                 }
                 // Reading an evicted iCloud/OneDrive original would download it (PLAN §6).
                 let local = prov.inspect(&src).is_ok_and(|p| !p.cloud_state.is_cloud_stub());
-                if !local || indexer_search::write_thumbnail(&src, &dst, THUMB_SIZE).is_err() {
+                let ok = local
+                    && indexer_search::thumbnail_jpeg(&src, THUMB_SIZE).and_then(|j| worker_key.write_file(&dst, &j)).is_ok();
+                if !ok {
                     failed.insert(src);
                 }
             }
         });
-        Self { dir, todo }
+        Self { dir, key, todo }
     }
 
-    /// The cached thumbnail, or `None` after queueing it (photos only).
+    /// The cached thumbnail as a `data:` URL, or `None` after queueing it (photos only).
     fn get(&self, hash: &str, src: &Path) -> Option<String> {
-        let dst = self.dir.join(format!("{hash}.jpg"));
-        if dst.is_file() {
-            return Some(dst.to_string_lossy().into_owned());
+        let dst = self.dir.join(format!("{hash}.thumb"));
+        match self.key.read_file(&dst) {
+            Ok(jpeg) => Some(format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(jpeg))),
+            Err(_) => {
+                let _ = self.todo.send((src.to_path_buf(), dst));
+                None
+            }
         }
-        let _ = self.todo.send((src.to_path_buf(), dst));
-        None
     }
 }
 
@@ -167,7 +187,7 @@ fn answer(idx: &HybridIndex, rerank_ok: bool, job: &SearchJob, thumbs: Option<&T
     let scope: Vec<PathBuf> = job.scope.iter().map(PathBuf::from).collect();
     let t = Instant::now();
     let hits = match idx.search_detailed(&job.query, limit, opts, &scope) {
-        Ok(h) => h.into_iter().map(|d| hit_dto(d, thumbs)).collect(),
+        Ok(h) => h.into_iter().enumerate().map(|(i, d)| hit_dto(d, thumbs.filter(|_| i < MAX_THUMBS))).collect(),
         Err(e) => return error(&format!("Suche fehlgeschlagen: {e:#}")),
     };
     let (modality, time) = idx.query_priors(&job.query);
@@ -301,25 +321,36 @@ mod tests {
     }
 
     #[test]
-    fn thumbnails_are_queued_then_served_from_the_cache() {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("IMG_1.png");
-        image::RgbImage::from_pixel(50, 30, image::Rgb([0, 120, 0])).save(&src).unwrap();
-        let thumbs = Thumbs::spawn(dir.path().join("thumbs"));
-        assert_eq!(thumbs.get("h1", &src), None, "first ask only queues");
-        let cached = dir.path().join("thumbs/h1.jpg");
-        let t0 = Instant::now();
-        while !cached.is_file() && t0.elapsed().as_secs() < 10 {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert_eq!(thumbs.get("h1", &src), Some(cached.to_string_lossy().into_owned()));
-        assert_eq!(thumbs.get("h2", &dir.path().join("gone.jpg")), None, "undecodable stays without thumbnail");
-    }
-
-    #[test]
     fn only_overtaken_ids_are_skipped() {
         assert!(is_superseded(3, 4));
         assert!(!is_superseded(4, 4), "fast and refined stage of the newest query both run");
         assert!(!is_superseded(0, 9), "id 0 means no id");
+    }
+
+    #[test]
+    fn thumbnail_cache_is_encrypted_and_served_inline() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("foto.png");
+        image::RgbImage::from_pixel(50, 30, image::Rgb([0, 120, 0])).save(&src).unwrap();
+        let cache = dir.path().join("thumbs");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("legacy.jpg"), b"plaintext").unwrap();
+        let thumbs = Thumbs::spawn(cache.clone(), Arc::new(IndexKey::ephemeral().unwrap()));
+
+        assert_eq!(thumbs.get("h1", &src), None, "first answer only queues it");
+        let sealed = cache.join("h1.thumb");
+        for _ in 0..200 {
+            if sealed.is_file() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let url = thumbs.get("h1", &src).expect("thumbnail after the worker ran");
+        let jpeg = base64::engine::general_purpose::STANDARD.decode(url.strip_prefix("data:image/jpeg;base64,").unwrap()).unwrap();
+        assert_eq!(image::load_from_memory(&jpeg).unwrap().width(), THUMB_SIZE);
+        let on_disk = std::fs::read(&sealed).unwrap();
+        assert!(image::load_from_memory(&on_disk).is_err() && !on_disk.starts_with(&[0xFF, 0xD8]), "plaintext JPEG on disk");
+        assert!(!cache.join("legacy.jpg").exists());
+        assert_eq!(thumbs.get("h2", &dir.path().join("gone.jpg")), None, "undecodable stays without thumbnail");
     }
 }

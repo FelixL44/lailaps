@@ -19,8 +19,9 @@ use tantivy::query::QueryParser;
 use tantivy::schema::{
     Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, STORED, STRING,
 };
+use tantivy::directory::RamDirectory;
 use tantivy::tokenizer::{Token, TokenStream, Tokenizer};
-use tantivy::{doc, Index, IndexReader, ReloadPolicy, TantivyDocument};
+use tantivy::{doc, Index, IndexReader, IndexSettings, ReloadPolicy, TantivyDocument};
 
 use crate::exif_fast::{is_exif_capable_extension, read_fast_exif};
 use crate::stopwords::{ascii_fold_lowercase, is_stopword, split_identifier_and_ascii_fold};
@@ -153,30 +154,15 @@ pub struct B2MetadataIndex {
     f_exif_meta: Field,
     f_extension: Field,
     metrics: B2BuildMetrics,
-    _temp_dir: Option<tempfile::TempDir>,
 }
 
 impl B2MetadataIndex {
     /// Builds a fresh `B2` metadata-only Tantivy BM25 index over `corpus_root`.
     /// Reads 0 bytes of document body text and performs 0 pixel ML; skips cloud stubs safely.
-    pub fn build_for_corpus(corpus_root: &Path, persist_dir: Option<&Path>) -> Result<Self> {
+    /// The index lives in RAM: never a plaintext temp dir with private filenames (FEL-226).
+    pub fn build_for_corpus(corpus_root: &Path) -> Result<Self> {
         let canonical_root = std::fs::canonicalize(corpus_root)
             .with_context(|| format!("Failed to canonicalize {}", corpus_root.display()))?;
-
-        let (index_dir, temp_guard) = match persist_dir {
-            Some(dir) => {
-                if dir.exists() {
-                    std::fs::remove_dir_all(dir)?;
-                }
-                std::fs::create_dir_all(dir)?;
-                (dir.to_path_buf(), None)
-            }
-            None => {
-                let td = tempfile::Builder::new().prefix("idxpur-b2-").tempdir()?;
-                let p = td.path().to_path_buf();
-                (p, Some(td))
-            }
-        };
 
         let mut schema_builder = Schema::builder();
         let exact_indexing = TextFieldIndexing::default()
@@ -210,7 +196,8 @@ impl B2MetadataIndex {
         let f_extension = schema_builder.add_text_field("extension", STRING);
 
         let schema = schema_builder.build();
-        let index = Index::create_in_dir(&index_dir, schema)?;
+        let ram = RamDirectory::create();
+        let index = Index::create(ram.clone(), schema, IndexSettings::default())?;
         index
             .tokenizers()
             .register(TOKENIZER_EXACT_ID, ExactIdentifierTokenizer);
@@ -321,7 +308,7 @@ impl B2MetadataIndex {
 
         writer.commit()?;
         let elapsed_secs = t0.elapsed().as_secs_f64().max(1e-6);
-        let disk_bytes = directory_size_bytes(&index_dir);
+        let disk_bytes = ram.total_mem_usage() as u64;
         let peak_ram_mib = current_memory_footprint_bytes().map(|b| b as f64 / (1024.0 * 1024.0));
 
         let reader = index
@@ -358,7 +345,6 @@ impl B2MetadataIndex {
             f_exif_meta,
             f_extension,
             metrics,
-            _temp_dir: temp_guard,
         })
     }
 
@@ -451,27 +437,6 @@ fn sanitize_for_tantivy(raw: &str) -> String {
         .join(" ")
 }
 
-fn directory_size_bytes(root: &Path) -> u64 {
-    let mut total = 0u64;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if let Ok(m) = std::fs::symlink_metadata(&p) {
-                if m.is_dir() {
-                    stack.push(p);
-                } else if m.is_file() {
-                    total += m.len();
-                }
-            }
-        }
-    }
-    total
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -496,7 +461,7 @@ mod tests {
         .unwrap();
         std::fs::write(dir.path().join("Projects/webapp-frontend/package.json"), b"{}").unwrap();
 
-        let idx = B2MetadataIndex::build_for_corpus(dir.path(), None).unwrap();
+        let idx = B2MetadataIndex::build_for_corpus(dir.path()).unwrap();
         assert_eq!(idx.build_metrics().indexed_files, 3);
 
         let r1 = idx.search("Steuerbescheid_2024.pdf", 5).unwrap();

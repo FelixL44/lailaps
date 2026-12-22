@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use indexer_core::compute_file_blake3_hex;
+use indexer_core::{compute_file_blake3_hex, IndexKey};
 use indexer_os::{
     current_memory_footprint_bytes, default_ocr_engine, default_provenance_reader,
     enter_background_indexing_mode, is_on_battery_power, OcrEngine, ProvenanceReader,
@@ -31,8 +31,9 @@ use tantivy::query::{BooleanQuery, ConstScoreQuery, Occur, Query, QueryParser, R
 use tantivy::schema::{
     Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, STORED, STRING,
 };
+use tantivy::directory::{Directory, RamDirectory};
 use tantivy::tokenizer::{Token, TokenStream, Tokenizer};
-use tantivy::{doc, Index, IndexReader, ReloadPolicy, TantivyDocument};
+use tantivy::{doc, Index, IndexReader, IndexSettings, ReloadPolicy, TantivyDocument};
 
 use crate::parsers::{
     build_identity_header_and_chunks, classify_modality, detect_language_deterministic,
@@ -287,46 +288,31 @@ pub struct B3FulltextIndex {
     f_header: Field,
     f_body: Field,
     metrics: B3BuildMetrics,
-    _temp_dir: Option<tempfile::TempDir>,
 }
 
 impl B3FulltextIndex {
     /// Builds the `B3` Multi-Field BM25F index over `corpus_root` using `workspace_root` to load
-    /// the pinned offline `GeoNames cities15000` K-D-Tree.
+    /// the pinned offline `GeoNames cities15000` K-D-Tree. The index lives in RAM; with `persist`
+    /// it is also written to that one file, sealed with the index key (FEL-226).
     pub fn build_for_corpus(
         corpus_root: &Path,
         workspace_root: &Path,
-        persist_dir: Option<&Path>,
+        persist: Option<(&Path, &IndexKey)>,
     ) -> Result<Self> {
         let canonical_root = std::fs::canonicalize(corpus_root)
             .with_context(|| format!("Failed to canonicalize {}", corpus_root.display()))?;
         let t0 = Instant::now();
         let (outcomes, blocked_secrets) = extract_corpus_docs(&canonical_root, workspace_root)?;
-        Self::build_from_outcomes(outcomes, blocked_secrets, persist_dir, t0)
+        Self::build_from_outcomes(outcomes, blocked_secrets, persist, t0)
     }
 
     /// Commits already-extracted documents (shared with the hybrid `S4`/`S5` stages).
     pub(crate) fn build_from_outcomes(
         outcomes: Vec<FileProcessOutcome>,
         mut blocked_secrets: usize,
-        persist_dir: Option<&Path>,
+        persist: Option<(&Path, &IndexKey)>,
         t0: Instant,
     ) -> Result<Self> {
-        let (index_dir, temp_guard) = match persist_dir {
-            Some(dir) => {
-                if dir.exists() {
-                    std::fs::remove_dir_all(dir)?;
-                }
-                std::fs::create_dir_all(dir)?;
-                (dir.to_path_buf(), None)
-            }
-            None => {
-                let td = tempfile::Builder::new().prefix("idxpur-b3-").tempdir()?;
-                let p = td.path().to_path_buf();
-                (p, Some(td))
-            }
-        };
-
         let mut sb = Schema::builder();
         let exact_opts = TextFieldIndexing::default()
             .set_tokenizer(TOK_EXACT_ID)
@@ -366,7 +352,9 @@ impl B3FulltextIndex {
         );
 
         let schema = sb.build();
-        let index = Index::create_in_dir(&index_dir, schema)?;
+        // In RAM, never a plaintext temp dir: eval over eval/personal would leave private text there.
+        let ram = RamDirectory::create();
+        let index = Index::create(ram.clone(), schema, IndexSettings::default())?;
         register_tokenizers(&index);
 
         // 3. Commit non-secret documents to Tantivy
@@ -423,8 +411,10 @@ impl B3FulltextIndex {
         }
 
         writer.commit()?;
+        // Merges after the commit rewrite segments; wait so the snapshot below is consistent.
+        writer.wait_merging_threads()?;
         let elapsed_secs = t0.elapsed().as_secs_f64().max(1e-6);
-        let disk_bytes = directory_size_bytes(&index_dir);
+        let disk_bytes = ram.total_mem_usage() as u64;
         let peak_ram_mib = current_memory_footprint_bytes().map(|b| b as f64 / (1024.0 * 1024.0));
 
         let reader = index
@@ -455,8 +445,16 @@ impl B3FulltextIndex {
             },
             peak_ram_mib,
         };
-        if temp_guard.is_none() {
-            std::fs::write(index_dir.join(B3_METRICS_FILE), serde_json::to_vec(&metrics)?)?;
+        if let Some((file, key)) = persist {
+            let mut files = vec![(B3_METRICS_FILE.to_string(), serde_json::to_vec(&metrics)?)];
+            let mut names: Vec<PathBuf> = index.directory().list_managed_files().into_iter().collect();
+            names.push(PathBuf::from("meta.json"));
+            for name in names {
+                if ram.exists(&name)? {
+                    files.push((name.to_string_lossy().into_owned(), ram.atomic_read(&name)?));
+                }
+            }
+            key.write_file(file, &pack_files(&files))?;
         }
 
         Ok(Self {
@@ -473,19 +471,22 @@ impl B3FulltextIndex {
             f_header,
             f_body,
             metrics,
-            _temp_dir: temp_guard,
         })
     }
 
-    /// Re-opens a B3 index persisted via `build_from_outcomes(.., Some(dir), ..)`.
-    pub(crate) fn open(dir: &Path) -> Result<Self> {
-        let index = Index::open_in_dir(dir)
-            .with_context(|| format!("Failed to open B3 index {}", dir.display()))?;
+    /// Re-opens a B3 index persisted via `build_from_outcomes(.., Some((file, key)), ..)`; it is
+    /// decrypted completely into RAM.
+    pub(crate) fn open(file: &Path, key: &IndexKey) -> Result<Self> {
+        let ram = RamDirectory::create();
+        for (name, data) in unpack_files(&key.read_file(file)?)? {
+            ram.atomic_write(Path::new(name), data)?;
+        }
+        let index = Index::open(ram.clone()).with_context(|| format!("Failed to open B3 index {}", file.display()))?;
         register_tokenizers(&index);
         let schema = index.schema();
         let f = |name: &str| schema.get_field(name).with_context(|| format!("B3 field {name}"));
         let metrics: B3BuildMetrics =
-            serde_json::from_slice(&std::fs::read(dir.join(B3_METRICS_FILE))?)?;
+            serde_json::from_slice(&ram.atomic_read(Path::new(B3_METRICS_FILE))?)?;
         let reader = index
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
@@ -504,7 +505,6 @@ impl B3FulltextIndex {
             index,
             reader,
             metrics,
-            _temp_dir: None,
         })
     }
 
@@ -990,25 +990,33 @@ fn sanitize_query_for_bm25f(raw: &str) -> String {
         .join(" ")
 }
 
-fn directory_size_bytes(root: &Path) -> u64 {
-    let mut total = 0u64;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if let Ok(m) = std::fs::symlink_metadata(&p) {
-                if m.is_dir() {
-                    stack.push(p);
-                } else if m.is_file() {
-                    total += m.len();
-                }
-            }
-        }
+/// Several files in one buffer: `[u32 name len][name][u64 data len][data]` per file.
+fn pack_files(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(files.iter().map(|(n, d)| 12 + n.len() + d.len()).sum());
+    for (name, data) in files {
+        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        out.extend_from_slice(data);
     }
-    total
+    out
+}
+
+fn unpack_files(mut buf: &[u8]) -> Result<Vec<(&str, &[u8])>> {
+    fn take<'a>(buf: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+        anyhow::ensure!(buf.len() >= n, "truncated index bundle");
+        let (head, rest) = buf.split_at(n);
+        *buf = rest;
+        Ok(head)
+    }
+    let mut out = Vec::new();
+    while !buf.is_empty() {
+        let n = u32::from_le_bytes(take(&mut buf, 4)?.try_into()?) as usize;
+        let name = std::str::from_utf8(take(&mut buf, n)?)?;
+        let len = usize::try_from(u64::from_le_bytes(take(&mut buf, 8)?.try_into()?))?;
+        out.push((name, take(&mut buf, len)?));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
