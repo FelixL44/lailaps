@@ -1,7 +1,7 @@
 //! Narrow OS-specific boundary for `indexer-pur` (AGENTS.md Rule 5).
 //!
 //! Only the four explicit platform adapters and OS process/security primitives live here:
-//! 1. [`FsWatcher`] (macOS `FSEvents` with persistent `EventId` / Windows `ReadDirectoryChangesW` & USN)
+//! 1. [`FsWatcher`] (macOS `FSEvents` with persistent `EventId` / Windows `ReadDirectoryChangesW`)
 //! 2. [`OcrEngine`] (macOS `Apple Vision` / Windows `Windows.Media.Ocr` + `RapidOCR-ONNX` fallback)
 //! 3. [`ProvenanceReader`] (macOS `kMDItemWhereFroms` + `SF_DATALESS` iCloud stub guard /
 //!    Windows `:Zone.Identifier` ADS + `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` OneDrive guard)
