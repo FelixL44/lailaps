@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use indexer_core::{
     compute_blake3_hex, enforce_offline_runtime, verify_all_artifacts, verify_ciphertext_on_disk,
-    verify_offline_env, ChunkInput, ContentBlobInput, EncryptedStore, FileRecordInput,
+    verify_offline_env, ChunkInput, ContentBlobInput, EncryptedStore, FileRecordInput, IndexKey,
     RuntimePaths, PINNED_ARTIFACTS,
 };
 use indexer_eval::{
@@ -303,6 +303,12 @@ fn resolve_keystore(ephemeral_key: bool) -> Box<dyn Keystore> {
     }
 }
 
+/// Key for the search index files (FEL-226), derived from the Keychain/DPAPI master key.
+fn search_index_key() -> Result<IndexKey> {
+    let master = default_keystore().get_or_create_master_key(DEFAULT_KEYSTORE_SERVICE, DEFAULT_KEYSTORE_ACCOUNT)?;
+    Ok(IndexKey::derive(&master))
+}
+
 /// `--ephemeral-key` is a fresh random key per run, so it also needs a throwaway DB: the real file
 /// from an earlier run is encrypted with another key and would fail to open (FEL-234).
 /// The returned `TempDir` must outlive the store.
@@ -423,8 +429,12 @@ async fn run_daemon(
         "indexer-pur local daemon ready (0-network mode)"
     );
 
-    let search_jobs =
-        daemon_search::spawn_search_worker(paths.index_dir.join(SEARCH_INDEX_DIR), paths.root_dir.clone());
+    // With --ephemeral-key the index key is throwaway too, so a real index will not open.
+    let search_jobs = daemon_search::spawn_search_worker(
+        paths.index_dir.join(SEARCH_INDEX_DIR),
+        paths.root_dir.clone(),
+        IndexKey::derive(&master_key),
+    );
     let ep_for_status = endpoint.clone();
     serve_local_ipc(&endpoint, shutdown_tx, shutdown_rx, move |req| {
         let store = Arc::clone(&store);
@@ -762,10 +772,7 @@ fn run_eval_cmd(
             corpus_dir,
             OsSearchMode::Fair,
         )?)),
-        EvalStageArg::B2 => Box::new(B2BaselineAdapter(B2MetadataIndex::build_for_corpus(
-            corpus_dir,
-            None,
-        )?)),
+        EvalStageArg::B2 => Box::new(B2BaselineAdapter(B2MetadataIndex::build_for_corpus(corpus_dir)?)),
         EvalStageArg::B3 => Box::new(B3BaselineAdapter(B3FulltextIndex::build_for_corpus(
             corpus_dir,
             &paths.root_dir,
@@ -1026,7 +1033,8 @@ fn run_build_cmd(paths: &RuntimePaths, roots: &[PathBuf]) -> Result<()> {
     }
     std::fs::create_dir_all(&tmp_dir)?;
     println!("Indexing {} folder(s) – 100 % local; this can take a while for large photo folders …", roots.len());
-    let idx = HybridIndex::build_for_roots(roots, &paths.root_dir, HybridMode::PriorsEvent, Some(&tmp_dir))?;
+    let key = search_index_key()?;
+    let idx = HybridIndex::build_for_roots(roots, &paths.root_dir, HybridMode::PriorsEvent, Some((&tmp_dir, &key)))?;
     let m = idx.build_metrics().clone();
     drop(idx);
     if final_dir.exists() {
@@ -1070,7 +1078,7 @@ async fn run_search_cmd(
     let local = if daemon {
         None
     } else {
-        let mut idx = HybridIndex::open(&paths.index_dir.join(SEARCH_INDEX_DIR), &paths.root_dir)?;
+        let mut idx = HybridIndex::open(&paths.index_dir.join(SEARCH_INDEX_DIR), &paths.root_dir, &search_index_key()?)?;
         if rerank != RerankArg::Off {
             idx.enable_rerank(&paths.root_dir, 5, rerank == RerankArg::Auto)?;
         }

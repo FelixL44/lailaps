@@ -15,6 +15,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use indexer_core::IndexKey;
 use indexer_os::current_memory_footprint_bytes;
 use indexer_search::{EmbeddingModelKind, SearchResultHit, TextEmbedder};
 use serde::{Deserialize, Serialize};
@@ -228,18 +229,19 @@ impl DenseTextIndex {
         Ok(Self::assemble(cfg, embedder, index, chunk_doc, docs, metrics))
     }
 
-    /// Writes vectors (`dense.usearch`) + chunk→doc map and doc metadata (`dense.json`) into `dir`.
-    pub(crate) fn save(&self, dir: &Path) -> Result<()> {
-        self.index.save(&dir.join("dense.usearch").to_string_lossy())?;
+    /// Writes vectors (`dense.usearch`) + chunk→doc map and doc metadata (`dense.json`) into `dir`,
+    /// both sealed with the index key (FEL-226).
+    pub(crate) fn save(&self, dir: &Path, key: &IndexKey) -> Result<()> {
+        key.write_file(&dir.join("dense.usearch"), &usearch_bytes(&self.index)?)?;
         let state = (&self.chunk_doc, &self.docs, &self.metrics);
-        std::fs::write(dir.join("dense.json"), serde_json::to_vec(&state)?)?;
+        key.write_file(&dir.join("dense.json"), &serde_json::to_vec(&state)?)?;
         Ok(())
     }
 
-    /// Re-opens a saved index; vectors are memory-mapped (`view`) to keep the warm RAM low.
-    pub(crate) fn open(dir: &Path, workspace_root: &Path, cfg: DenseStageConfig) -> Result<Self> {
+    /// Re-opens a saved index, decrypted into RAM (no mmap: the file on disk is ciphertext).
+    pub(crate) fn open(dir: &Path, workspace_root: &Path, cfg: DenseStageConfig, key: &IndexKey) -> Result<Self> {
         let (chunk_doc, docs, metrics): (Vec<u32>, Vec<DenseDoc>, DenseBuildMetrics) =
-            serde_json::from_slice(&std::fs::read(dir.join("dense.json"))?)?;
+            serde_json::from_slice(&key.read_file(&dir.join("dense.json"))?)?;
         let embedder = TextEmbedder::load_for_queries(workspace_root, cfg.model, cfg.dims)?;
         anyhow::ensure!(embedder.dims() == metrics.dims, "dense index dims mismatch");
         let index = Index::new(&IndexOptions {
@@ -248,7 +250,7 @@ impl DenseTextIndex {
             quantization: ScalarKind::F16,
             ..Default::default()
         })?;
-        index.view(&dir.join("dense.usearch").to_string_lossy())?;
+        index.load_from_buffer(&key.read_file(&dir.join("dense.usearch"))?)?;
         Ok(Self::assemble(cfg, embedder, index, chunk_doc, docs, metrics))
     }
 
@@ -434,6 +436,13 @@ fn aggregate(repr: DenseRepresentation, sims: &[f32], n_chunks: usize) -> f32 {
         }
         _ => top1,
     }
+}
+
+/// A USearch index serialized into memory, ready to be sealed.
+pub(crate) fn usearch_bytes(index: &Index) -> Result<Vec<u8>> {
+    let mut buf = vec![0u8; index.serialized_length()];
+    index.save_to_buffer(&mut buf)?;
+    Ok(buf)
 }
 
 #[cfg(test)]
