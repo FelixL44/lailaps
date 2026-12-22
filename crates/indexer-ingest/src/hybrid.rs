@@ -24,7 +24,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use indexer_os::current_memory_footprint_bytes;
 use indexer_search::priors::{
-    parse_modality, parse_time, query_place_candidates, time_agreement, QueryModality,
+    parse_modality, parse_time, query_place_candidates, time_agreement, QueryModality, TimeHint,
 };
 use indexer_search::{ascii_fold_lowercase, EmbeddingModelKind, SearchResultHit, SiglipEncoder, TextEmbedder};
 use serde::{Deserialize, Serialize};
@@ -169,6 +169,35 @@ struct DocMeta {
     /// Identity header + body start for the `S6` cross-encoder (empty in pre-FEL-202 indexes).
     #[serde(default)]
     rerank_text: String,
+}
+
+/// Per-query switches of the live daemon: the UI's instant/refined stages and its removable prior chips.
+#[derive(Debug, Clone, Copy)]
+pub struct SearchOpts {
+    /// `false` skips the `S6` cross-encoder even in rerank mode (the UI's instant stage).
+    pub rerank: bool,
+    pub modality_prior: bool,
+    pub time_prior: bool,
+}
+
+impl Default for SearchOpts {
+    fn default() -> Self {
+        Self { rerank: true, modality_prior: true, time_prior: true }
+    }
+}
+
+/// A ranked hit plus the evidence that put it there (the UI's "Gefunden über" chips).
+#[derive(Debug, Clone)]
+pub struct DetailedHit {
+    pub hit: SearchResultHit,
+    /// Content/EXIF event date, else file mtime (`YYYY-MM-DD`).
+    pub date: Option<String>,
+    pub keyword: bool,
+    pub semantic: bool,
+    pub photo: bool,
+    pub time_match: bool,
+    /// Query token that matched one of the file's offline-geo places.
+    pub place: Option<String>,
 }
 
 pub struct HybridIndex {
@@ -393,7 +422,7 @@ impl HybridIndex {
             self.calibration = Some(cal.clone());
             let mut xs = Vec::new();
             for (q, relevant) in dev {
-                let (ranked, _) = self.first_stage(q)?;
+                let (ranked, _) = self.first_stage(q, SearchOpts::default())?;
                 let top: Vec<&String> = ranked.iter().take(depth).map(|(h, _)| h).collect();
                 for (h, r) in top.iter().zip(self.rerank(q, &top)?) {
                     xs.push((r, if relevant.contains(*h) { 1.0 } else { 0.0 }));
@@ -407,10 +436,10 @@ impl HybridIndex {
                 // Third pass: per dev query (margin, first stage right?, reranked right?).
                 let mut rows = Vec::new();
                 for (q, relevant) in dev {
-                    let (mut ranked, parts) = self.first_stage(q)?;
+                    let (mut ranked, parts) = self.first_stage(q, SearchOpts::default())?;
                     let m = top_margin(&ranked);
                     let first_ok = ranked.first().is_some_and(|(h, _)| relevant.contains(h));
-                    self.apply_rerank(q, &mut ranked, &parts, depth)?;
+                    self.apply_rerank(q, &mut ranked, &parts, depth, SearchOpts::default())?;
                     let rerank_ok = ranked.first().is_some_and(|(h, _)| relevant.contains(h));
                     rows.push((m, first_ok, rerank_ok));
                 }
@@ -445,30 +474,66 @@ impl HybridIndex {
         Ok(vec![(Channel::Bm25, bm25), (Channel::Dense, dense), (Channel::Photo, photo)])
     }
 
+    /// The modality and time hint the query parser reads from `query` (shown as prior chips).
+    pub fn query_priors(&self, query: &str) -> (QueryModality, TimeHint) {
+        (parse_modality(query), parse_time(query, self.today))
+    }
+
+    fn modality(query: &str, opts: SearchOpts) -> QueryModality {
+        if opts.modality_prior { parse_modality(query) } else { QueryModality::Unknown }
+    }
+
+    fn time_hint(&self, query: &str, opts: SearchOpts) -> TimeHint {
+        if opts.time_prior { parse_time(query, self.today) } else { TimeHint::default() }
+    }
+
     pub fn search(&self, query: &str, top_k: usize) -> Result<Vec<SearchResultHit>> {
-        let (mut ranked, parts) = self.first_stage(query)?;
-        if let HybridMode::Rerank { depth, routed } = self.mode {
+        Ok(self.search_detailed(query, top_k, SearchOpts::default())?.into_iter().map(|d| d.hit).collect())
+    }
+
+    pub fn search_detailed(&self, query: &str, top_k: usize, opts: SearchOpts) -> Result<Vec<DetailedHit>> {
+        let (mut ranked, parts) = self.first_stage(query, opts)?;
+        if let (true, HybridMode::Rerank { depth, routed }) = (opts.rerank, self.mode) {
             let tau = self.calibration.as_ref().and_then(|c| c.router_margin);
             let margin = top_margin(&ranked);
             if routed && tau.is_some_and(|t| margin >= t) {
                 tracing::info!("reranker skipped: top-1 leads by {margin:.2} ≥ τ {:.2}", tau.unwrap_or_default());
             } else {
                 let t = Instant::now();
-                self.apply_rerank(query, &mut ranked, &parts, depth)?;
+                self.apply_rerank(query, &mut ranked, &parts, depth, opts)?;
                 tracing::info!("reranked top-{depth} in {} ms (top-1 margin was {margin:.2})", t.elapsed().as_millis());
             }
         }
+        let time = self.time_hint(query, opts);
+        let places = query_place_candidates(query);
+        // BM25 only returns docs with matching terms, so any BM25 hit counts. Dense and photo always
+        // return neighbours: they count when the channel alone says p ≥ 0.5, and without a BM25 hit
+        // the stronger of the two is named anyway, so no ranked hit is left without a reason.
+        let found = |h: &str, mine: fn(&Evidence) -> f32, other: fn(&Evidence) -> f32| {
+            parts.get(h).is_some_and(|e| {
+                let (p, q) = (1.0 - mine(e), 1.0 - other(e));
+                p >= 0.5 || (!e.bm25_hit && p > 0.0 && p >= q)
+            })
+        };
         Ok(ranked
             .into_iter()
             .take(top_k)
             .filter_map(|(h, score)| {
                 let m = self.meta.get(&h)?;
-                Some(SearchResultHit {
-                    abs_path: m.abs_path.clone().into(),
-                    content_blake3: h,
-                    filename: m.filename.clone(),
-                    score,
-                    badge: m.badge.clone(),
+                Some(DetailedHit {
+                    date: m.event_date.clone().or_else(|| m.mtime_date.clone()),
+                    keyword: parts.get(&h).is_some_and(|e| e.bm25_hit),
+                    semantic: found(&h, |e| e.dense_miss, |e| e.photo_miss),
+                    photo: found(&h, |e| e.photo_miss, |e| e.dense_miss),
+                    time_match: time_agreement(&time, m.event_date.as_deref()) > 0,
+                    place: places.iter().find(|t| m.places.contains(*t)).cloned(),
+                    hit: SearchResultHit {
+                        abs_path: m.abs_path.clone().into(),
+                        content_blake3: h,
+                        filename: m.filename.clone(),
+                        score,
+                        badge: m.badge.clone(),
+                    },
                 })
             })
             .collect())
@@ -480,10 +545,11 @@ impl HybridIndex {
         ranked: &mut [(String, f32)],
         parts: &HashMap<String, Evidence>,
         depth: usize,
+        opts: SearchOpts,
     ) -> Result<()> {
         let cal = self.calibration.as_ref().context("S6 used before fit_calibration()")?;
         let (a, b) = *cal.params.get(&Channel::Rerank).context("no reranker calibration")?;
-        let g = Channel::Rerank.gate(parse_modality(query));
+        let g = Channel::Rerank.gate(Self::modality(query, opts));
         let n = depth.min(ranked.len());
         let top: Vec<String> = ranked[..n].iter().map(|(h, _)| h.clone()).collect();
         let logits = self.rerank(query, &top.iter().collect::<Vec<_>>())?;
@@ -501,7 +567,7 @@ impl HybridIndex {
 
     /// `S4`/`S5` fused ranking, plus per-doc channel evidence (calibrated modes only) so `S6`
     /// can swap the dense evidence for the cross-encoder's.
-    fn first_stage(&self, query: &str) -> Result<(Vec<(String, f32)>, HashMap<String, Evidence>)> {
+    fn first_stage(&self, query: &str, opts: SearchOpts) -> Result<(Vec<(String, f32)>, HashMap<String, Evidence>)> {
         let channels = self.channels(query)?;
         let mut fused: HashMap<String, f32> = HashMap::new();
         let mut parts: HashMap<String, Evidence> = HashMap::new();
@@ -517,7 +583,7 @@ impl HybridIndex {
                 .calibration
                 .as_ref()
                 .context("calibrated hybrid stage used before fit_calibration()")?;
-            let modality = parse_modality(query);
+            let modality = Self::modality(query, opts);
             // noisy-OR: accumulate Π(1 - g·p) per doc and channel group, convert at the end.
             for (ch, hits) in &channels {
                 let (a, b) = cal.params[ch];
@@ -529,15 +595,19 @@ impl HybridIndex {
                         dense_miss: 1.0,
                         photo_miss: 1.0,
                         prior: 0.0,
+                        bm25_hit: false,
                     });
                     match ch {
-                        Channel::Bm25 => e.bm25_miss *= 1.0 - g * p,
+                        Channel::Bm25 => {
+                            e.bm25_miss *= 1.0 - g * p;
+                            e.bm25_hit = true;
+                        }
                         Channel::Dense => e.dense_miss *= 1.0 - g * p,
                         _ => e.photo_miss *= 1.0 - g * p,
                     }
                 }
             }
-            let time = parse_time(query, self.today);
+            let time = self.time_hint(query, opts);
             let places = query_place_candidates(query);
             for (h, e) in &mut parts {
                 let prior = &mut e.prior;
@@ -572,6 +642,8 @@ struct Evidence {
     dense_miss: f32,
     photo_miss: f32,
     prior: f32,
+    /// BM25 returned the doc at all (its calibrated p can underflow to 0 on tiny corpora).
+    bm25_hit: bool,
 }
 
 fn top_margin(ranked: &[(String, f32)]) -> f32 {
@@ -721,6 +793,12 @@ mod tests {
         };
         assert_eq!(names(&built), names(&reopened));
         assert_eq!(names(&reopened)[0], "miete.txt");
+
+        let fast = reopened
+            .search_detailed("Mietvertrag Lissabon", 1, SearchOpts { rerank: false, ..SearchOpts::default() })
+            .unwrap();
+        assert_eq!(fast[0].hit.filename, "miete.txt");
+        assert!(fast[0].keyword, "BM25 matched 'Mietvertrag' literally, so the hit must say so");
     }
 
     #[test]

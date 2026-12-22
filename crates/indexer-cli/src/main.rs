@@ -1,3 +1,4 @@
+mod daemon_search;
 mod setup;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
@@ -413,9 +414,12 @@ async fn run_daemon(
         "indexer-pur local daemon ready (0-network mode)"
     );
 
+    let search_jobs =
+        daemon_search::spawn_search_worker(paths.index_dir.join(SEARCH_INDEX_DIR), paths.root_dir.clone());
     let ep_for_status = endpoint.clone();
     serve_local_ipc(&endpoint, shutdown_tx, shutdown_rx, move |req| {
         let store = Arc::clone(&store);
+        let search_jobs = search_jobs.clone();
         let ep = ep_for_status.clone();
         let ks = keystore_name.clone();
         let fw = fs_watcher_name.clone();
@@ -458,14 +462,15 @@ async fn run_daemon(
                         }),
                     }
                 }
-                // shortcut: daemon search and folder listing are stubs until FEL-229/FEL-230 keep the index warm here.
-                IpcRequest::Search { request_id, .. } => IpcResponse::SearchResults {
-                    request_id,
-                    stage: indexer_ipc::SearchStage::Fast,
-                    hits: Vec::new(),
-                    latency_ms: 0.0,
-                    priors: Vec::new(),
-                },
+                IpcRequest::Search { query, limit, request_id, rerank, scope, disabled_priors } => {
+                    let (reply, answer) = tokio::sync::oneshot::channel();
+                    let job = daemon_search::SearchJob { query, limit, request_id, rerank, scope, disabled_priors, reply };
+                    if search_jobs.send(job).is_err() {
+                        return IpcResponse::Error { message: "search worker stopped".into() };
+                    }
+                    answer.await.unwrap_or_else(|_| IpcResponse::Error { message: "search worker stopped".into() })
+                }
+                // shortcut: folder listing is a stub until FEL-230 adds a folder table to the index.
                 IpcRequest::ListFolders { .. } => IpcResponse::Folders {
                     folders: Vec::new(),
                 },

@@ -1,0 +1,233 @@
+//! Warm search for the daemon (FEL-229): the hybrid index plus its models are loaded once on a
+//! dedicated thread and answer IPC v2 `search` requests from the UI.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Instant;
+
+use indexer_ingest::{DetailedHit, HybridIndex, SearchOpts};
+use indexer_ipc::{HitModality, HitReasonDto, IpcResponse, QueryPriorDto, ReasonKind, SearchHitDto, SearchStage};
+use indexer_search::priors::{QueryModality, Season, TimeHint};
+use tokio::sync::oneshot;
+
+/// Cross-encoder depth of the refined stage; same as `indexer-pur search --rerank auto`.
+const RERANK_DEPTH: usize = 5;
+/// Upper bound on `limit` from the socket; the UI asks for 14.
+const MAX_LIMIT: usize = 100;
+
+pub struct SearchJob {
+    pub query: String,
+    pub limit: usize,
+    pub request_id: u64,
+    pub rerank: bool,
+    pub scope: Vec<String>,
+    pub disabled_priors: Vec<String>,
+    pub reply: oneshot::Sender<IpcResponse>,
+}
+
+/// Starts the search thread. The index owns llama.cpp/ONNX sessions, so it stays on this one
+/// thread; jobs queue up, and a job overtaken by a newer `request_id` in the queue is skipped
+/// (the user has typed on). A running search is not interrupted.
+pub fn spawn_search_worker(index_dir: PathBuf, workspace_root: PathBuf) -> mpsc::Sender<SearchJob> {
+    let (tx, rx) = mpsc::channel::<SearchJob>();
+    std::thread::spawn(move || {
+        let t = Instant::now();
+        let loaded = open_warm(&index_dir, &workspace_root);
+        match &loaded {
+            Ok((_, rerank)) => tracing::info!(rerank, "search index warm in {} ms", t.elapsed().as_millis()),
+            Err(e) => tracing::warn!("search unavailable: {e:#}"),
+        }
+        while let Ok(first) = rx.recv() {
+            let mut batch = vec![first];
+            batch.extend(rx.try_iter());
+            let newest = batch.iter().map(|j| j.request_id).max().unwrap_or(0);
+            for job in batch {
+                let resp = if is_superseded(job.request_id, newest) {
+                    error("superseded by a newer search")
+                } else {
+                    match &loaded {
+                        Ok((idx, rerank_ok)) => answer(idx, *rerank_ok, &job),
+                        Err(e) => error(&format!("Kein Suchindex verfügbar: {e:#}")),
+                    }
+                };
+                let _ = job.reply.send(resp);
+            }
+        }
+    });
+    tx
+}
+
+/// Opens the persisted index and switches on the routed `S6` reranker when the index supports it.
+fn open_warm(index_dir: &Path, workspace_root: &Path) -> anyhow::Result<(HybridIndex, bool)> {
+    let mut idx = HybridIndex::open(index_dir, workspace_root)?;
+    let rerank = match idx.enable_rerank(workspace_root, RERANK_DEPTH, true) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("refined stage off, instant stage only: {e:#}");
+            // enable_rerank may have switched the mode before failing to load the model
+            idx = HybridIndex::open(index_dir, workspace_root)?;
+            false
+        }
+    };
+    Ok((idx, rerank))
+}
+
+/// `0` is "no id" (e.g. a scripted client) and is never skipped.
+fn is_superseded(request_id: u64, newest: u64) -> bool {
+    request_id != 0 && request_id < newest
+}
+
+fn error(message: &str) -> IpcResponse {
+    IpcResponse::Error { message: message.into() }
+}
+
+fn answer(idx: &HybridIndex, rerank_ok: bool, job: &SearchJob) -> IpcResponse {
+    let off = |prefix: &str| job.disabled_priors.iter().any(|k| k.starts_with(prefix));
+    let opts = SearchOpts { rerank: job.rerank && rerank_ok, modality_prior: !off("kind:"), time_prior: !off("time") };
+    let limit = job.limit.clamp(1, MAX_LIMIT);
+    let scope: Vec<&Path> = job.scope.iter().map(Path::new).collect();
+    let t = Instant::now();
+    // shortcut: scope filters the fused candidate pool (≤ 3 × 50 docs), so a small folder can come up
+    // empty; FEL-230 moves the filter into BM25F/USearch.
+    let top_k = if scope.is_empty() { limit } else { usize::MAX };
+    let hits = match idx.search_detailed(&job.query, top_k, opts) {
+        Ok(h) => h,
+        Err(e) => return error(&format!("Suche fehlgeschlagen: {e:#}")),
+    };
+    let hits: Vec<SearchHitDto> = hits
+        .into_iter()
+        .filter(|d| scope.is_empty() || scope.iter().any(|s| d.hit.abs_path.starts_with(s)))
+        .take(limit)
+        .map(hit_dto)
+        .collect();
+    let (modality, time) = idx.query_priors(&job.query);
+    IpcResponse::SearchResults {
+        request_id: job.request_id,
+        stage: if opts.rerank { SearchStage::Refined } else { SearchStage::Fast },
+        hits,
+        latency_ms: (t.elapsed().as_secs_f64() * 10_000.0).round() / 10.0,
+        priors: prior_chips(modality, time),
+    }
+}
+
+fn hit_dto(d: DetailedHit) -> SearchHitDto {
+    let mut reasons = Vec::new();
+    let mut add = |kind, label: String| reasons.push(HitReasonDto { kind, label });
+    if d.keyword {
+        add(ReasonKind::Text, "Stichwort".into());
+    }
+    if d.semantic {
+        add(ReasonKind::Text, "Inhalt".into());
+    }
+    if d.photo {
+        add(ReasonKind::ImageContent, "Bildinhalt".into());
+    }
+    if let Some(p) = &d.place {
+        add(ReasonKind::Place, format!("Ort {}", capitalize(p)));
+    }
+    if d.time_match {
+        if let Some(date) = &d.date {
+            add(ReasonKind::Date, format!("Datum {}", month_year(date)));
+        }
+    }
+    SearchHitDto {
+        modality: modality_of(&d.hit.filename),
+        abs_path: d.hit.abs_path.to_string_lossy().into_owned(),
+        filename: d.hit.filename,
+        score: d.hit.score,
+        badge: d.hit.badge,
+        // shortcut: no snippet or thumbnail yet; the thumbnail cache comes with FEL-231.
+        snippet: None,
+        date: d.date,
+        reasons,
+        thumbnail_path: None,
+    }
+}
+
+/// Chips for what the parser understood; keys are what the UI sends back in `disabled_priors`.
+fn prior_chips(modality: QueryModality, time: TimeHint) -> Vec<QueryPriorDto> {
+    let mut out = Vec::new();
+    match modality {
+        QueryModality::Photo => out.push(QueryPriorDto { key: "kind:photo".into(), label: "Typ: Foto".into() }),
+        QueryModality::Document => out.push(QueryPriorDto { key: "kind:document".into(), label: "Typ: Dokument".into() }),
+        QueryModality::Unknown => {}
+    }
+    if !time.is_empty() {
+        let season = time.season.map(|s| match s {
+            Season::Spring => "Frühling",
+            Season::Summer => "Sommer",
+            Season::Autumn => "Herbst",
+            Season::Winter => "Winter",
+        });
+        let label = [season.map(str::to_string), time.year.map(|y| y.to_string())].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        out.push(QueryPriorDto { key: "time".into(), label: format!("Zeit: {label}") });
+    }
+    out
+}
+
+fn modality_of(filename: &str) -> HitModality {
+    let ext = filename.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "jpg" | "jpeg" | "heic" | "heif" | "png" | "gif" | "webp" | "tif" | "tiff" | "dng" | "raw" | "cr2" | "nef" | "arw" => HitModality::Photo,
+        "pdf" => HitModality::Pdf,
+        "doc" | "docx" | "odt" | "rtf" | "txt" | "md" | "pages" => HitModality::Document,
+        "xls" | "xlsx" | "ods" | "csv" | "numbers" => HitModality::Spreadsheet,
+        "ppt" | "pptx" | "odp" | "key" => HitModality::Slides,
+        _ => HitModality::Other,
+    }
+}
+
+const MONTHS: [&str; 12] = ["Jan", "Feb", "März", "Apr", "Mai", "Juni", "Juli", "Aug", "Sep", "Okt", "Nov", "Dez"];
+
+fn month_year(date: &str) -> String {
+    match (date.get(0..4), date.get(5..7).and_then(|m| m.parse::<usize>().ok())) {
+        (Some(y), Some(m @ 1..=12)) => format!("{} {y}", MONTHS[m - 1]),
+        _ => date.to_string(),
+    }
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use indexer_search::SearchResultHit;
+
+    #[test]
+    fn hit_and_prior_mapping() {
+        let d = DetailedHit {
+            hit: SearchResultHit {
+                abs_path: "/x/Fotos/IMG_1.HEIC".into(),
+                content_blake3: "h".into(),
+                filename: "IMG_1.HEIC".into(),
+                score: 1.0,
+                badge: "Foto".into(),
+            },
+            date: Some("2019-01-14".into()),
+            keyword: false,
+            semantic: false,
+            photo: true,
+            time_match: true,
+            place: Some("bariloche".into()),
+        };
+        let dto = hit_dto(d);
+        assert_eq!(dto.modality, HitModality::Photo);
+        let labels: Vec<_> = dto.reasons.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, ["Bildinhalt", "Ort Bariloche", "Datum Jan 2019"]);
+
+        let chips = prior_chips(QueryModality::Photo, TimeHint { year: Some(2026), season: Some(Season::Summer) });
+        let chips: Vec<_> = chips.iter().map(|c| (c.key.as_str(), c.label.as_str())).collect();
+        assert_eq!(chips, [("kind:photo", "Typ: Foto"), ("time", "Zeit: Sommer 2026")]);
+        assert!(prior_chips(QueryModality::Unknown, TimeHint::default()).is_empty());
+    }
+
+    #[test]
+    fn only_overtaken_ids_are_skipped() {
+        assert!(is_superseded(3, 4));
+        assert!(!is_superseded(4, 4), "fast and refined stage of the newest query both run");
+        assert!(!is_superseded(0, 9), "id 0 means no id");
+    }
+}
