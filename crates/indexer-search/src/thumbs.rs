@@ -10,7 +10,7 @@ use image::RgbImage;
 /// A `size`×`size` centre-cropped JPEG of `src`, in memory: the daemon seals it before it touches
 /// the disk (FEL-226). HEIC/HEIF go through the OS decoder like SigLIP.
 pub fn thumbnail_jpeg(src: &Path, size: u32) -> Result<Vec<u8>> {
-    let img = match image::open(src) {
+    let img = match crate::siglip::open_upright(src) {
         Ok(img) => img.resize_to_fill(size, size, FilterType::Triangle).to_rgb8(),
         Err(_) => RgbImage::from_raw(size, size, indexer_os::decode_image_rgb_square(src, size)?)
             .context("OS decoder returned a wrong buffer size")?,
