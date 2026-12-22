@@ -35,52 +35,39 @@ fn ort_env() -> Result<&'static ort::environment::Environment> {
     Ok(ORT_ENV.get_or_init(|| env))
 }
 
-pub struct SiglipEncoder {
+fn session(workspace_root: &Path, file: &str) -> Result<Session> {
+    let p = workspace_root.join("models/siglip2").join(file);
+    anyhow::ensure!(p.is_file(), "Missing {} – run `indexer-pur setup` first", p.display());
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+    Session::builder(ort_env()?)
+        .map_err(|e| anyhow!("ort builder: {e}"))?
+        .with_intra_threads(threads)
+        .map_err(|e| anyhow!("ort threads: {e}"))?
+        // Idle ORT workers otherwise busy-spin and steal CPU from llama.cpp between queries.
+        .with_config_entry("session.intra_op.allow_spinning", "0")
+        .map_err(|e| anyhow!("ort spinning: {e}"))?
+        // Explicit CPU EP: ort's default auto-device policy registers CoreML on macOS, which
+        // compiles hundreds of temp `.mlmodelc` partitions per process and diverges from Windows.
+        .with_execution_providers([ort::ep::CPU::default().build()])
+        .map_err(|e| anyhow!("ort cpu ep: {e}"))?
+        .commit_from_file(&p)
+        .map_err(|e| anyhow!("ort load {}: {e}", p.display()))
+}
+
+/// Text tower: turns a query into the vector space of the photos. All a search needs.
+pub struct SiglipText {
     text: Mutex<Session>,
-    vision: Option<Mutex<Session>>,
     tokenizer: Tokenizer,
 }
 
-impl SiglipEncoder {
-    pub fn load(workspace_root: &Path, with_vision: bool) -> Result<Self> {
-        let dir = workspace_root.join("models/siglip2");
-        let env = ort_env()?;
-        let session = |file: &str| -> Result<Session> {
-            let p = dir.join(file);
-            anyhow::ensure!(p.is_file(), "Missing {} – run `indexer-pur setup` first", p.display());
-            let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
-            Session::builder(env)
-                .map_err(|e| anyhow!("ort builder: {e}"))?
-                .with_intra_threads(threads)
-                .map_err(|e| anyhow!("ort threads: {e}"))?
-                // Idle ORT workers otherwise busy-spin and steal CPU from llama.cpp between queries.
-                .with_config_entry("session.intra_op.allow_spinning", "0")
-                .map_err(|e| anyhow!("ort spinning: {e}"))?
-                // Explicit CPU EP: ort's default auto-device policy registers CoreML on macOS, which
-                // compiles hundreds of temp `.mlmodelc` partitions per process and diverges from Windows.
-                .with_execution_providers([ort::ep::CPU::default().build()])
-                .map_err(|e| anyhow!("ort cpu ep: {e}"))?
-                .commit_from_file(&p)
-                .map_err(|e| anyhow!("ort load {}: {e}", p.display()))
-        };
-        let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
-            .map_err(|e| anyhow!("siglip tokenizer: {e}"))?;
-        let text = session("text_model_int8.onnx")?;
-        let vision = if with_vision {
-            Some(Mutex::new(session("vision_model_fp16.onnx")?))
-        } else {
-            None
-        };
-        Ok(Self {
-            text: Mutex::new(text),
-            vision,
-            tokenizer,
-        })
-    }
+/// Image tower: embeds photos. All an index build needs.
+pub struct SiglipVision(Mutex<Session>);
 
-    /// Frees the ~180 MB vision tower once indexing is done (search only needs the text tower).
-    pub fn drop_vision(&mut self) {
-        self.vision = None;
+impl SiglipText {
+    pub fn load(workspace_root: &Path) -> Result<Self> {
+        let tokenizer = Tokenizer::from_file(workspace_root.join("models/siglip2/tokenizer.json"))
+            .map_err(|e| anyhow!("siglip tokenizer: {e}"))?;
+        Ok(Self { text: Mutex::new(session(workspace_root, "text_model_int8.onnx")?), tokenizer })
     }
 
     pub fn embed_text(&self, query: &str) -> Result<Vec<f32>> {
@@ -100,11 +87,14 @@ impl SiglipEncoder {
         pooled(&out["pooler_output"])
     }
 
+}
+
+impl SiglipVision {
+    pub fn load(workspace_root: &Path) -> Result<Self> {
+        Ok(Self(Mutex::new(session(workspace_root, "vision_model_fp16.onnx")?)))
+    }
+
     pub fn embed_image(&self, path: &Path) -> Result<Vec<f32>> {
-        let vision = self
-            .vision
-            .as_ref()
-            .ok_or_else(|| anyhow!("SigLIP loaded without vision tower"))?;
         // `image` crate first (deterministic across OSes); ImageIO fallback for HEIC/HEIF etc.
         let rgb: Vec<u8> = match open_upright(path) {
             Ok(img) => img
@@ -123,7 +113,7 @@ impl SiglipEncoder {
             }
         }
         let input = Tensor::from_array(([1usize, 3, IMAGE_SIZE as usize, IMAGE_SIZE as usize], chw))?;
-        let mut s = vision.lock().map_err(|_| anyhow!("siglip vision lock poisoned"))?;
+        let mut s = self.0.lock().map_err(|_| anyhow!("siglip vision lock poisoned"))?;
         let out = s.run(ort::inputs!["pixel_values" => input])?;
         pooled(&out["pooler_output"])
     }
@@ -174,8 +164,8 @@ mod tests {
             eprintln!("skipping: SigLIP or public corpus missing");
             return;
         }
-        let enc = SiglipEncoder::load(&root, true).unwrap();
-        let img = enc.embed_image(&photo).unwrap();
+        let (enc, vision) = (SiglipText::load(&root).unwrap(), SiglipVision::load(&root).unwrap());
+        let img = vision.embed_image(&photo).unwrap();
         let dog = enc.embed_text("ein brauner Hund im Schnee").unwrap();
         let beach = enc.embed_text("sunset at a sandy beach with a palm tree").unwrap();
         let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
@@ -195,7 +185,7 @@ mod tests {
                 .output()
                 .is_ok_and(|o| o.status.success());
             if ok {
-                let v = enc.embed_image(&heic).unwrap();
+                let v = vision.embed_image(&heic).unwrap();
                 assert!(dot(&img, &v) > 0.9, "heic vs jpeg cosine {}", dot(&img, &v));
             }
         }

@@ -28,7 +28,7 @@ use indexer_os::current_memory_footprint_bytes;
 use indexer_search::priors::{
     parse_modality, parse_time, query_place_candidates, time_agreement, QueryModality, TimeHint,
 };
-use indexer_search::{ascii_fold_lowercase, clean_query_tokens, EmbeddingModelKind, SearchResultHit, SiglipEncoder, TextEmbedder};
+use indexer_search::{ascii_fold_lowercase, clean_query_tokens, EmbeddingModelKind, SearchResultHit, SiglipText, SiglipVision, TextEmbedder};
 use serde::{Deserialize, Serialize};
 use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 
@@ -230,7 +230,7 @@ pub struct HybridIndex {
     dense: DenseTextIndex,
     workspace_root: PathBuf,
     /// Loaded on first use, like the text embedder.
-    siglip: OnceCell<SiglipEncoder>,
+    siglip: OnceCell<SiglipText>,
     reranker: Option<TextEmbedder>,
     photo_index: Index,
     photo_keys: Vec<String>,
@@ -372,12 +372,13 @@ impl HybridIndex {
 
         let dense_cfg = mode.dense_config();
         let known_text = known.as_ref().map(|k| &k.text);
-        let dense = DenseTextIndex::build_from_outcomes(&outcomes, workspace_root, dense_cfg, known_text, Instant::now())?;
+        let mut dense = DenseTextIndex::build_from_outcomes(&outcomes, workspace_root, dense_cfg, known_text, Instant::now())?;
+        dense.unload_model(); // ~800 MB that the photos would otherwise come on top of (FEL-241)
         let b3_file = persist.map(|(d, k)| (d.join(B3_FILE), k));
         let b3_persist = b3_file.as_ref().map(|(f, k)| (f.as_path(), *k));
         let b3 = B3FulltextIndex::build_from_outcomes(outcomes, blocked, b3_persist, Instant::now())?;
 
-        let mut siglip = OnceCell::new();
+        let vision = OnceCell::new();
         let photo_index = Index::new(&IndexOptions {
             dimensions: indexer_search::SIGLIP_DIMS,
             metric: MetricKind::Cos,
@@ -406,7 +407,7 @@ impl HybridIndex {
                     continue;
                 }
             }
-            let encoder = get_or_load(&siglip, || SiglipEncoder::load(workspace_root, true))?;
+            let encoder = get_or_load(&vision, || SiglipVision::load(workspace_root))?;
             match encoder.embed_image(Path::new(&path)) {
                 Ok(v) => {
                     photo_index.add(photo_keys.len() as u64, &v)?;
@@ -417,9 +418,7 @@ impl HybridIndex {
             }
         }
         let photo_embed_secs = tp.elapsed().as_secs_f64().max(1e-6);
-        if let Some(s) = siglip.get_mut() {
-            s.drop_vision();
-        }
+        drop(vision);
 
         let disk = b3.build_metrics().index_disk_bytes
             + dense.build_metrics().index_disk_bytes
@@ -450,7 +449,7 @@ impl HybridIndex {
             b3,
             dense,
             workspace_root: workspace_root.to_path_buf(),
-            siglip,
+            siglip: OnceCell::new(),
             reranker: load_reranker(mode, workspace_root)?,
             photo_index,
             photo_key_of: key_map(&photo_keys),
@@ -492,8 +491,8 @@ impl HybridIndex {
         Ok(serde_json::from_slice(&key.read_file(&dir.join(ROOTS_FILE))?)?)
     }
 
-    fn siglip(&self) -> Result<&SiglipEncoder> {
-        get_or_load(&self.siglip, || SiglipEncoder::load(&self.workspace_root, false))
+    fn siglip(&self) -> Result<&SiglipText> {
+        get_or_load(&self.siglip, || SiglipText::load(&self.workspace_root))
     }
 
     fn read(dir: &Path, workspace_root: &Path, key: &IndexKey) -> Result<Self> {

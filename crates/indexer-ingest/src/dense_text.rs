@@ -299,6 +299,11 @@ impl DenseTextIndex {
         Ok(e)
     }
 
+    /// The next query loads the (smaller) query model again.
+    pub(crate) fn unload_model(&mut self) {
+        self.embedder = OnceCell::new();
+    }
+
     /// Takes over the loaded model of the index this one replaces.
     pub(crate) fn adopt_embedder(&mut self, old: &mut Self) {
         self.embedder = std::mem::take(&mut old.embedder);
