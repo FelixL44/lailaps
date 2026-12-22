@@ -339,6 +339,9 @@ pub fn decode_image_rgb_square(path: &Path, _size: u32) -> Result<Vec<u8>> {
     bail!("no OS image decoder for {} on this platform", path.display())
 }
 
+#[cfg(all(test, windows))]
+mod windows_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -488,4 +488,83 @@ mod tests {
         let hits: HashSet<String> = [alias.clone()].into_iter().collect();
         assert!(checked_hit(&hits, &alias).is_err());
     }
+
+    /// Fails instead of hanging when Windows answers with a message box.
+    #[cfg(windows)]
+    fn within_30s<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(f()));
+        rx.recv_timeout(Duration::from_secs(30)).expect("Windows did not answer within 30 s (a message box?)")
+    }
+
+    /// A file in a folder with an umlaut and spaces, as (plain path, canonicalized `\\?\` path).
+    /// The daemon's hits carry the second form (FEL-239).
+    #[cfg(windows)]
+    fn hit_paths(root: &Path, name: &str) -> [PathBuf; 2] {
+        let dir = root.join("Fotos Größe Übersicht");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(name), b"x").unwrap();
+        let real = std::fs::canonicalize(dir.join(name)).unwrap();
+        let plain = real.to_string_lossy().strip_prefix(r"\\?\").expect("test premise").to_owned();
+        [plain.into(), real]
+    }
+
+    /// Opens through a throwaway file type (HKCU, removed again) whose program notes the path it got.
+    #[cfg(windows)]
+    #[test]
+    fn canonicalized_hit_opens() {
+        const KEYS: [&str; 2] = [r"HKCU\Software\Classes\.indexerpurtest", r"HKCU\Software\Classes\indexerpurtest"];
+        struct Cleanup;
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for key in KEYS {
+                    let _ = Command::new("reg").args(["delete", key, "/f"]).output();
+                }
+            }
+        }
+        let _cleanup = Cleanup;
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("opened.log");
+        let set = |key: &str, value: &str| {
+            let out = Command::new("reg").args(["add", key, "/ve", "/d", value, "/f"]).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        set(KEYS[0], "indexerpurtest");
+        set(
+            &format!(r"{}\shell\open\command", KEYS[1]),
+            &format!(r#"cmd.exe /d /c echo "%1">"{}""#, marker.display()),
+        );
+        let opened = hit_paths(dir.path(), "scan 1.indexerpurtest").map(|path| {
+            let _ = std::fs::remove_file(&marker);
+            let p = path.to_string_lossy().into_owned();
+            let result = within_30s(move || tauri_plugin_opener::open_path(p, None::<&str>).map_err(|e| e.to_string()));
+            for _ in 0..100 {
+                if std::fs::metadata(&marker).is_ok_and(|m| m.len() > 0) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let got = std::fs::read(&marker).map(|b| String::from_utf8_lossy(&b).trim().to_owned());
+            println!("open {}: {result:?}, program got: {got:?}", path.display());
+            result.is_ok() && got.is_ok_and(|g| g.contains("scan 1.indexerpurtest"))
+        });
+        assert_eq!(opened, [true, true], "[plain path, canonicalized path]");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn canonicalized_hit_is_revealed() {
+        let dir = tempfile::tempdir().unwrap();
+        let [plain, real] = hit_paths(dir.path(), "scan 1.txt");
+        // Network drive form, via the C$ admin share (needs an administrator, which the CI runner is).
+        let share = PathBuf::from(format!(r"\\localhost\{}", plain.to_string_lossy().replacen(':', "$", 1)));
+        let real_share = std::fs::canonicalize(&share).expect("admin share C$ reachable");
+        let revealed = [plain, real, share, real_share].map(|path| {
+            let p = path.clone();
+            let result = within_30s(move || tauri_plugin_opener::reveal_item_in_dir(p).map_err(|e| e.to_string()));
+            println!("reveal {}: {result:?}", path.display());
+            result.is_ok()
+        });
+        assert_eq!(revealed, [true; 4], "[plain, canonicalized, network, canonicalized network]");
+    }
 }
