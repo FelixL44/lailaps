@@ -60,9 +60,10 @@ const STOPWORDS_RAW: &[&str] = &[
     "tua", "um", "uma", "umas", "uns", "voce", "voces",
 ];
 
-fn stopword_set() -> &'static HashSet<&'static str> {
-    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
-    SET.get_or_init(|| STOPWORDS_RAW.iter().copied().collect())
+fn stopword_set() -> &'static HashSet<String> {
+    static SET: OnceLock<HashSet<String>> = OnceLock::new();
+    // Folded like the tokens they are compared with, else "für" (→ "fur") never matches.
+    SET.get_or_init(|| STOPWORDS_RAW.iter().map(|w| ascii_fold_lowercase(w)).collect())
 }
 
 pub fn is_stopword(folded_lower_token: &str) -> bool {
@@ -202,6 +203,7 @@ mod tests {
     fn cleans_de_en_es_pt_stopwords_while_preserving_identifiers() {
         let de = clean_query_tokens("Studienbescheinigung von der Universität in Mexiko");
         assert_eq!(de, vec!["Studienbescheinigung", "Universität", "Mexiko"]);
+        assert_eq!(clean_query_tokens("Mietvertrag für die Wohnung über Lissabon"), vec!["Mietvertrag", "Wohnung", "Lissabon"]);
 
         let nav = clean_query_tokens("fn calibrate_cross_modal_logits");
         assert!(nav.contains(&"calibrate_cross_modal_logits".to_string()));

@@ -43,6 +43,8 @@ const DOC_CUES: &[&str] = &[
     "invoice", "contract", "document", "spreadsheet", "slides", "factura", "contrato", "documento",
 ];
 
+const DOC_SUFFIXES: &[&str] = &["vertrag", "rechnung", "bescheid", "bescheinigung", "dokument"];
+
 fn tokens(query: &str) -> Vec<String> {
     ascii_fold_lowercase(query)
         .split(|c: char| !c.is_alphanumeric())
@@ -57,7 +59,10 @@ pub fn parse_modality(query: &str) -> QueryModality {
     let photo = toks
         .iter()
         .any(|t| PHOTO_CUES.contains(&t.as_str()) || t.ends_with("foto") || t.ends_with("fotos"));
-    let doc = toks.iter().any(|t| DOC_CUES.contains(&t.as_str()));
+    // German compounds: "Mietvertrag", "Steuerbescheid", "Studienbescheinigung".
+    let doc = toks
+        .iter()
+        .any(|t| DOC_CUES.contains(&t.as_str()) || DOC_SUFFIXES.iter().any(|s| t.ends_with(s)));
     match (photo, doc) {
         (true, false) => QueryModality::Photo,
         (false, true) => QueryModality::Document,
@@ -173,6 +178,7 @@ mod tests {
         assert_eq!(parse_modality("Strandfoto aus Cancún Mexiko vom Sommer 2019"), QueryModality::Photo);
         assert_eq!(parse_modality("Gescannte Geburtsurkunde vom Standesamt"), QueryModality::Document);
         assert_eq!(parse_modality("Cargo.toml"), QueryModality::Unknown);
+        assert_eq!(parse_modality("Mietvertrag Lissabon"), QueryModality::Document);
 
         let h = parse_time("Strandfoto aus Cancún vom Sommer 2019", (2026, 12));
         assert_eq!(h, TimeHint { year: Some(2019), season: Some(Season::Summer) });

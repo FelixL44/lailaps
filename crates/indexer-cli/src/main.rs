@@ -129,6 +129,10 @@ enum Commands {
         /// Explicit override required to evaluate the frozen `test` split for official ablation runs.
         #[arg(long)]
         unlock_frozen_test_split: bool,
+        /// Hybrid stages: use the calibration the product ships with instead of fitting one on the
+        /// `dev` queries of this file.
+        #[arg(long)]
+        shipped_calibration: bool,
         /// Optional dataset label for reports (auto-detected from path if omitted).
         #[arg(long)]
         dataset_name: Option<String>,
@@ -272,6 +276,7 @@ async fn async_main(command: Commands, paths: RuntimePaths) -> Result<()> {
             stage,
             split,
             unlock_frozen_test_split,
+            shipped_calibration,
             dataset_name,
             out_md,
             out_json,
@@ -282,6 +287,7 @@ async fn async_main(command: Commands, paths: RuntimePaths) -> Result<()> {
             stage,
             split,
             unlock_frozen_test_split,
+            shipped_calibration,
             dataset_name,
             out_md,
             out_json,
@@ -713,6 +719,7 @@ fn run_eval_cmd(
     stage: EvalStageArg,
     split: EvalSplitArg,
     unlock_frozen_test_split: bool,
+    shipped_calibration: bool,
     dataset_name_override: Option<String>,
     out_md: Option<PathBuf>,
     out_json: Option<PathBuf>,
@@ -760,6 +767,8 @@ fn run_eval_cmd(
         top_k: 20,
     };
 
+    // Empty = keep the shipped calibration.
+    let fit_on: &[EvalQuery] = if shipped_calibration { &[] } else { &queries };
     let system_box: Box<dyn SearchSystem + '_> = match stage {
         EvalStageArg::Null => Box::new(NullSearchSystem),
         EvalStageArg::Oracle => Box::new(OracleSearchSystem { corpus: &corpus }),
@@ -784,20 +793,20 @@ fn run_eval_cmd(
         EvalStageArg::S3DocVector => dense_stage(corpus_dir, paths, DenseStageConfig::S3_DOC_VECTOR)?,
         EvalStageArg::S7Dense4b => dense_stage(corpus_dir, paths, DenseStageConfig::S7_QWEN3_4B)?,
         EvalStageArg::S7Hybrid4b => {
-            hybrid_stage(corpus_dir, paths, HybridMode::Ceiling4b, &queries, out_json.as_ref())?
+            hybrid_stage(corpus_dir, paths, HybridMode::Ceiling4b, fit_on, out_json.as_ref())?
         }
         EvalStageArg::S3SplitContext => {
             dense_stage(corpus_dir, paths, DenseStageConfig::S3_SPLIT_CONTEXT)?
         }
-        EvalStageArg::S4Rrf => hybrid_stage(corpus_dir, paths, HybridMode::Rrf, &queries, out_json.as_ref())?,
+        EvalStageArg::S4Rrf => hybrid_stage(corpus_dir, paths, HybridMode::Rrf, fit_on, out_json.as_ref())?,
         EvalStageArg::S4Calibrated => {
-            hybrid_stage(corpus_dir, paths, HybridMode::Calibrated, &queries, out_json.as_ref())?
+            hybrid_stage(corpus_dir, paths, HybridMode::Calibrated, fit_on, out_json.as_ref())?
         }
         EvalStageArg::S5Mtime => {
-            hybrid_stage(corpus_dir, paths, HybridMode::PriorsMtime, &queries, out_json.as_ref())?
+            hybrid_stage(corpus_dir, paths, HybridMode::PriorsMtime, fit_on, out_json.as_ref())?
         }
         EvalStageArg::S5Priors => {
-            hybrid_stage(corpus_dir, paths, HybridMode::PriorsEvent, &queries, out_json.as_ref())?
+            hybrid_stage(corpus_dir, paths, HybridMode::PriorsEvent, fit_on, out_json.as_ref())?
         }
         EvalStageArg::S6RerankK5
         | EvalStageArg::S6RerankK10
@@ -811,7 +820,7 @@ fn run_eval_cmd(
                 EvalStageArg::S6RoutedK5 => (5, true),
                 _ => (10, true),
             };
-            hybrid_stage(corpus_dir, paths, HybridMode::Rerank { depth, routed }, &queries, out_json.as_ref())?
+            hybrid_stage(corpus_dir, paths, HybridMode::Rerank { depth, routed }, fit_on, out_json.as_ref())?
         }
     };
 
@@ -928,7 +937,9 @@ fn hybrid_stage(
     out_json: Option<&PathBuf>,
 ) -> Result<Box<dyn SearchSystem>> {
     let mut idx = HybridIndex::build_for_corpus(corpus_dir, &paths.root_dir, mode)?;
-    if mode.needs_calibration() {
+    if queries.is_empty() {
+        idx.use_shipped_calibration();
+    } else if mode.needs_calibration() {
         // Always fit on `dev` only, whatever split is evaluated, so `test` never leaks into tuning.
         let dev: Vec<(String, std::collections::HashSet<String>)> = queries
             .iter()

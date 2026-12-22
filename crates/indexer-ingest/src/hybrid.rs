@@ -35,6 +35,12 @@ use crate::bm25f_fulltext::{extract_corpus_docs, B3FulltextIndex, ExtractedB3Doc
 use crate::dense_text::{scope_keys, search_in_scope, usearch_bytes, DenseStageConfig, DenseTextIndex};
 
 const CHANNEL_DEPTH: usize = 50;
+/// Nearest photos looked at before text photos are set aside. shortcut: beyond ~3000 screenshots
+/// that all beat the real photos for a query, photos go missing; split the index then.
+const PHOTO_SCAN: usize = 3000;
+/// Image evidence of a photo that is mostly text (chat screenshot, receipt). SigLIP pulls short
+/// German queries towards any German text, and these files are found by that text anyway (FEL-237).
+const TEXT_PHOTO_WEIGHT: f32 = 0.2;
 const RRF_K: f32 = 60.0;
 /// Log-odds bonus/penalty of the `S5` priors (fixed, not tuned on dev).
 const TIME_PRIOR_LOGIT: f32 = 1.2;
@@ -129,21 +135,20 @@ pub struct Calibration {
 }
 
 impl Calibration {
-    /// Platt parameters fitted on the public `dev` split (`dev_s4-calibrated.calibration.json`).
+    /// Platt parameters fitted on the public `dev` split (`dev_s6-routed-k5.calibration.json`).
     /// shortcut: BM25 scores scale with corpus size, so these drift on large personal corpora;
     /// refit on `eval/personal` dev once it exists (FEL-224).
     pub fn public_default() -> Self {
         Self {
             params: HashMap::from([
-                (Channel::Bm25, (6.66996, -27.129738)),
+                (Channel::Bm25, (6.136_317_7, -25.004_063)),
                 (Channel::Dense, (33.883144, -19.633085)),
-                (Channel::Photo, (54.319798, -9.494287)),
-                // `dev_s6-routed-k5.calibration.json`
-                (Channel::Rerank, (0.448_026, -0.092_474_49)),
+                (Channel::Photo, (56.135_433, -9.835_616)),
+                (Channel::Rerank, (0.450_661_06, -0.112_313_13)),
             ]),
             fitted_on_queries: 30,
             samples: HashMap::new(),
-            router_margin: Some(0.024_308_443),
+            router_margin: Some(0.056_123_257),
         }
     }
 }
@@ -441,6 +446,11 @@ impl HybridIndex {
         self.calibration.as_ref()
     }
 
+    /// The calibration `open` uses, for evaluating the product as shipped.
+    pub fn use_shipped_calibration(&mut self) {
+        self.calibration = Some(Calibration::public_default());
+    }
+
     /// Fits per-channel Platt scaling. Callers must pass **dev-split** queries only, each with the
     /// set of relevant `content_blake3` (grade ≥ 1), so the frozen `test` split never leaks in.
     pub fn fit_calibration(&mut self, dev: &[(String, HashSet<String>)]) -> Result<&Calibration> {
@@ -517,19 +527,27 @@ impl HybridIndex {
             .and_then(|a| scope_keys(a.iter().filter_map(|h| self.photo_key_of.get(h)).map(|&k| k..k + 1)));
         if !self.photo_keys.is_empty() && !small.as_ref().is_some_and(Vec::is_empty) {
             let q = self.siglip.embed_text(query)?;
-            let k = CHANNEL_DEPTH.min(self.photo_keys.len());
-            let sims = match allowed {
-                None => {
-                    let m = self.photo_index.search(&q, k)?;
-                    m.keys.into_iter().zip(m.distances).map(|(key, d)| (key, 1.0 - d)).collect()
-                }
-                Some(a) => search_in_scope(&self.photo_index, &q, k, small.as_deref(), |key| {
-                    a.contains(&self.photo_keys[key as usize])
-                })?,
+            let in_scope = |key: u64| allowed.is_none_or(|a| a.contains(&self.photo_keys[key as usize]));
+            let sims = if small.is_some() {
+                search_in_scope(&self.photo_index, &q, PHOTO_SCAN, small.as_deref(), in_scope)?
+            } else {
+                // Exact, not HNSW: a text query lies far from all image vectors, and the graph walk
+                // then missed the whole true top 5 for every fifth query. 5 ms for 10k photos.
+                let m = self.photo_index.exact_search(&q, PHOTO_SCAN.min(self.photo_keys.len()))?;
+                m.keys.into_iter().zip(m.distances).filter(|(key, _)| in_scope(*key)).map(|(key, d)| (key, 1.0 - d)).collect()
             };
-            photo = sims.into_iter().map(|(key, s)| (self.photo_keys[key as usize].clone(), s)).collect();
+            let (text, plain): (Vec<_>, Vec<_>) = sims
+                .into_iter()
+                .map(|(key, s)| (self.photo_keys[key as usize].clone(), s))
+                .partition(|(h, _)| self.has_text(h));
+            // Text photos get their own places, so they cannot push photos out of the channel.
+            photo = plain.into_iter().take(CHANNEL_DEPTH).chain(text.into_iter().take(CHANNEL_DEPTH)).collect();
         }
         Ok(vec![(Channel::Bm25, bm25), (Channel::Dense, dense), (Channel::Photo, photo)])
+    }
+
+    fn has_text(&self, hash: &str) -> bool {
+        self.meta.get(hash).is_some_and(|m| !body_of(&m.rerank_text).trim().is_empty())
     }
 
     /// Indexed folders whose last path segments match `prefix` (`Fotos/20` → `…/Fotos/2019`;
@@ -671,6 +689,7 @@ impl HybridIndex {
                 let (a, b) = cal.params[ch];
                 let g = ch.gate(modality);
                 for (h, s) in hits {
+                    let g = if *ch == Channel::Photo && self.has_text(h) { g * TEXT_PHOTO_WEIGHT } else { g };
                     let p = sigmoid(a * ch.feature(*s) + b);
                     let e = parts.entry(h.clone()).or_insert(Evidence {
                         bm25_miss: 1.0,
@@ -905,12 +924,17 @@ fn rerank_text(d: &ExtractedB3Doc) -> String {
     format!("File: {}\nFolder: {folder}\n{}\n{}", d.filename, d.header, words.join(" "))
 }
 
+/// The body part of [`rerank_text`] (File / Folder / identity header / body).
+fn body_of(rerank_text: &str) -> &str {
+    rerank_text.splitn(4, '\n').nth(3).unwrap_or_default()
+}
+
 /// `SNIPPET_WORDS` body words of `rerank_text` (see [`rerank_text`]) starting a few words before
 /// the first query word they contain, else the body start.
 /// shortcut: only the stored first `RERANK_TEXT_WORDS` body words are searched, so a match deeper
 /// in a long document shows the beginning; store per-chunk offsets if users miss it.
 fn snippet(rerank_text: &str, query: &str) -> Option<String> {
-    let body = rerank_text.splitn(4, '\n').nth(3)?; // File / Folder / identity header / body
+    let body = body_of(rerank_text);
     let words: Vec<&str> = body.split_whitespace().collect();
     if words.is_empty() {
         return None;

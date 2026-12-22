@@ -6,6 +6,7 @@ diary.jsonl
 
 # Generated synthetic corpus binaries (recreated deterministically by eval/make_messy_corpus.py)
 eval/public/corpus/
+eval/public/screenshots/corpus/
 
 # Local indexes, caches, and model weights
 .indexer/

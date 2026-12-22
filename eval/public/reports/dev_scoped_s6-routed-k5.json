@@ -2,7 +2,7 @@
   "stage_id": "S6-routed-k5",
   "dataset_name": "public",
   "split_evaluated": "dev",
-  "timestamp_unix": 1797943548,
+  "timestamp_unix": 1797965100,
   "overall": {
     "query_count": 30,
     "recall_at_1": 0.9,
@@ -159,20 +159,20 @@
   },
   "latency": {
     "query_count": 30,
-    "cold_wake_ms": 34.257208,
-    "warm_p50_ms": 52.722625,
-    "warm_p95_ms": 84.30995800000001,
-    "warm_p99_ms": 92.43770799999999,
-    "warm_mean_ms": 51.36759762068966
+    "cold_wake_ms": 32.545042,
+    "warm_p50_ms": 52.791,
+    "warm_p95_ms": 91.537875,
+    "warm_p99_ms": 92.268375,
+    "warm_mean_ms": 50.277556068965524
   },
   "system_cost": {
-    "phys_footprint_mib": 1655.3632431030273,
-    "resident_mib": 1983.96875,
-    "peak_index_ram_mib": 1235.440658569336,
-    "index_disk_mib": 7.092714309692383,
-    "kb_per_file": 2.4209798177083335,
+    "phys_footprint_mib": 1395.519401550293,
+    "resident_mib": 3059.125,
+    "peak_index_ram_mib": 1213.9405899047852,
+    "index_disk_mib": 7.0865983963012695,
+    "kb_per_file": 2.4188922526041665,
     "corpus_files": 3000,
-    "docs_per_min": 978.5156036886261,
-    "photos_per_min": 878.8901110255222
+    "docs_per_min": 1003.2293788358522,
+    "photos_per_min": 887.1907855697792
   }
 }

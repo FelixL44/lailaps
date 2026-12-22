@@ -17,15 +17,15 @@
 
 | Metric | Value | Target Budget |
 | :--- | ---: | :--- |
-| Warm `p50` latency | 52.72 ms | — |
-| Warm `p95` latency | 84.31 ms | `< 120.00 ms` |
-| Warm `p99` latency | 92.44 ms | — |
-| Cold-Wake latency (1st query) | 34.26 ms | — |
-| `phys_footprint` / Working Set RAM | 1655.36 MiB | `<= 1331.20 MiB` (1.3 GB) |
-| Resident incl. mmap'd model weights | 1983.97 MiB | — |
+| Warm `p50` latency | 52.79 ms | — |
+| Warm `p95` latency | 91.54 ms | `< 120.00 ms` |
+| Warm `p99` latency | 92.27 ms | — |
+| Cold-Wake latency (1st query) | 32.55 ms | — |
+| `phys_footprint` / Working Set RAM | 1395.52 MiB | `<= 1331.20 MiB` (1.3 GB) |
+| Resident incl. mmap'd model weights | 3059.12 MiB | — |
 | Corpus files | 3000 | — |
 | Index size on disk | 7.09 MiB | — |
 | Index cost per file | 2.42 KiB/file | — |
-| Peak indexing RAM | 1235.44 MiB | — |
-| Indexing throughput (all files) | 979 files/min | — |
-| Photo EXIF throughput | 879 photos/min | — |
+| Peak indexing RAM | 1213.94 MiB | — |
+| Indexing throughput (all files) | 1003 files/min | — |
+| Photo EXIF throughput | 887 photos/min | — |

@@ -1,4 +1,4 @@
-.PHONY: build setup verify test verify-sandbox corpus-public eval-public eval-dense eval-hybrid
+.PHONY: build setup verify test verify-sandbox corpus-public eval-public eval-dense eval-hybrid eval-screenshots
 
 build:
 	cargo build --release -p indexer-cli
@@ -94,3 +94,10 @@ eval-hybrid: build
 		eval/public/reports/dev_b3.json eval/public/reports/dev_s3-split-context.json \
 		$(foreach s,$(HYBRID_STAGES),eval/public/reports/dev_$(s).json) \
 		--out-md eval/public/reports/dev_hybrid_ablation_table.md
+
+# FEL-237: photos vs. chat screenshots, with the shipped calibration
+eval-screenshots: build
+	@test -d eval/public/screenshots/corpus || uv run --project eval --python 3.12 python eval/make_screenshot_corpus.py
+	./target/release/indexer-pur eval --queries eval/public/screenshots/queries.jsonl --corpus eval/public/screenshots/corpus \
+		--stage s6-routed-k5 --shipped-calibration --dataset-name screenshots \
+		--out-md eval/public/reports/screenshots_s6-routed-k5.md --out-json eval/public/reports/screenshots_s6-routed-k5.json
