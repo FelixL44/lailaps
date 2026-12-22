@@ -10,6 +10,8 @@
 pub mod fs_watcher;
 pub mod keystore;
 pub mod ocr;
+#[cfg(windows)]
+pub mod pipe_security;
 pub mod process;
 pub mod provenance;
 
@@ -25,4 +27,6 @@ pub use process::{
     current_memory_footprint_bytes, current_resident_bytes, enter_background_indexing_mode, is_on_battery_power,
     secure_private_dir,
 };
+#[cfg(windows)]
+pub use pipe_security::{pipe_server_is_current_user, with_current_user_only_security_attributes};
 pub use provenance::{default_provenance_reader, CloudStubState, FileProvenance, ProvenanceReader};

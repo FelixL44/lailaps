@@ -83,11 +83,71 @@ Ein Generator-Skript (`make_messy_corpus.py`) erzeugt ~3.000 realistisch „unor
   - Parallel bei jeder Query (< 20 ms): Query-Vektor für `Qwen3-Embedding` (Text) + Query-Vektor für `SigLIP 2 Text-Tower` (Fotos) + BM25F.
   - Text-Kandidaten (Top-20 Dateien) werden von **`Qwen3-Reranker-0.6B`** (GGUF Q8_0, ~600 MB) nachgerankt.
   - Kalibrierte Late-Fusion zwischen Text-Reranker-Logits und `SigLIP 2`-Foto-Scores (gelernt auf dem `dev`-Split), damit bei *„Foto vom Hund im Schnee“* Fotos oben stehen und bei *„Studienbescheinigung Mexiko“* das PDF (oder das abfotografierte Dokument!).
-- **Zeit- & Typ-Filter aus der Anfrage:** Deterministischer Parser (< 1 ms, kein LLM) für Zeitangaben (*„letzten Sommer“*, *„2019“*) und Modalität (*„Foto/Bild“*, *„PDF“*, *„Folie“*, *„Tabelle“*) als **weicher Prior** (kein harter `mtime`-Filter!).
+- **Zeit- & Typ-Filter aus der Anfrage:** Deterministischer Parser (< 1 ms, kein LLM) für Zeitangaben (*„letzten Sommer“*, *„2019“*) und Modalität (*„Foto/Bild“*, *„PDF“*, *„Folie“*, *„Tabelle“*) als **weicher Prior** (kein harter `mtime`-Filter!). Ausnahme: Ein explizit gewählter `/Ordner` ist ein **harter** Filter (§3.4).
 - **Lokale LLM-Query-Umschreibung:** Im Live-Standardpfad **aus** (spart 2,5 GB RAM und ~500 ms); wird in Ablationsstufe `S7` als Offline-Ceiling bzw. optionaler „Deep-Search“-Fallback evaluiert.
 
 ### 3.4 Minimale UI (macOS & Windows)
-- **Tauri v2** (~8 MB Binary, natives `WKWebView` auf macOS / `WebView2` auf Windows): Globaler Hotkey öffnet ein minimalistisches Suchfeld; Top-Treffer mit Datei-Icon bzw. sofortigem Foto-Thumbnail, Grund-Badge (z. B. `S. 1 · Spanisch · Aug 2024`), `Space` für Schnellvorschau (natives macOS QuickLook / leichtgewichtige Bild-&-PDF-Vorschau auf Windows), `Enter` zum Öffnen, `⌘/Ctrl+Enter` zum Anzeigen im Finder/Explorer.
+
+Ein schwebendes Suchfeld, das auch Laien am Familien-PC ohne Erklärung bedienen: Spotlight-*Stil* ohne Apple-Logo, -Namen oder -Icons; Bedien-Vorbild zusätzlich [Maccy](https://github.com/p0deje/Maccy) (tastaturzentriert, dichte Liste, macht nur eine Sache). Kein Chat, keine generierten Antworten: nur eine gerankte Trefferliste mit Vorschau und Begründung.
+
+**Quelle der Wahrheit** ist der Vertrag IPC v2 in `crates/indexer-ipc` (`IpcRequest::Search { query, limit, request_id, rerank, scope, disabled_priors }`, `ListFolders`, `SearchHitDto` mit `modality`/`date`/`reasons`/`thumbnail_path`, `QueryPriorDto`, `FolderDto`) mit Fixture `ui/fixtures/ipc-v2.json` und Vertragstests auf beiden Seiten. `ui/app.js` spricht nur über `ui/backend.js` mit dem Daemon; im Browser antwortet `ui/mock.js` im selben Format. Markierung unten: ✅ = so in `ui/` bzw. im Vertrag umgesetzt, ⚠ = Lücke mit zuständigem Ticket.
+
+**Fenster (Tauri-v2-Hülle, FEL-231).** ⚠ Rahmenlos, transparent, Glas-Effekt (macOS Vibrancy, Windows Mica/Acrylic), zentriert im oberen Drittel, ~700 px breit, hell/dunkel nach System (✅ in `style.css`). Globaler Hotkey öffnet/schließt, Fokusverlust schließt, Fenster < 100 ms nach Hotkey, Binary ~10 MB, natives `WKWebView` / `WebView2`. Die Windows-Hülle (`crates/indexer-app`) liefert zuerst nur `ipc`, `open_path`, `reveal_path`; Hotkey, Glas, Schnellvorschau und Pins/Verlauf-Speicher folgen.
+
+**Suchfeld, Ordner-Scope und Priors.**
+- ✅ Platzhalter „Suchen … (/ für Ordner)“, mit Scope „In diesem Ordner suchen …“.
+- **Slash-Scope ist ein harter Filter.** ✅ `/` am Feldanfang zeigt Ordnervorschläge aus dem Index (nicht aus dem Dateisystem): Name, grauer Elternpfad, Dateianzahl, max. 9 Zeilen. Gleichnamige Ordner erscheinen als Gruppe „Alle „Fotos““ (Union aller Ordner namens `Fotos`) plus Einzeleinträge. `/Fotos/2019` matcht die letzten Pfadsegmente; Groß-/Kleinschreibung und Akzente egal; Unterordner eingeschlossen; in der UI immer `/`, auch auf Windows. `Tab`/`Enter` übernimmt als Chip, `/Fotos` + Leerzeichen übernimmt automatisch bei exaktem Namen, `⌫` im leeren Feld entfernt den Chip, `×` am Chip ebenso. Der Chip zeigt im Tooltip alle enthaltenen Pfade. Im Vertrag ist `scope` eine Liste absoluter Ordnerpfade.
+- **Invariante:** Eine Suche mit Scope liefert nie eine Datei außerhalb des Scopes (Test in FEL-230). ⚠ Heute filtert der Daemon den fusionierten Kandidatenpool nach (`shortcut`); FEL-230 ersetzt das durch einen Filter *während* BM25F-, USearch- und SigLIP-Suche, damit kleine Ordner nicht leer ausgehen.
+- **Zeit- und Typ-Hinweise bleiben weiche Priors** (§3.3). ✅ Was der Parser verstanden hat, kommt als `priors` zurück und steht als Chip-Zeile „Verstanden: Typ: Foto · Zeit: Winter“ über der Liste. `×` schaltet einen Prior ab (Key geht in `disabled_priors`, gleiche Anfrage, Auswahl bleibt), `↺` schaltet ihn wieder an. Begründung der Trennung: Den Ordner hat der Nutzer ausdrücklich gewählt, die Absicht ist sicher. Zeit/Typ sind aus Freitext geraten, und `mtime` lügt oft (§7.1); als harter Filter würden sie den Recall zerstören.
+
+**Zweistufiges Ranking ohne Umsortieren unter der Auswahl.** ✅ Jeder Tastendruck schickt sofort Stufe `fast` (`rerank: false`) mit neuer `request_id`; Antworten auf ältere IDs und eine späte `fast`-Antwort nach der `refined`-Antwort werden verworfen. Bei mehr als einem Wort folgt nach 260 ms Tipp-Pause Stufe `refined` (`rerank: true`, S6-Reranker + Router). Hat der Nutzer die Auswahl inzwischen bewegt (Pfeiltaste, Klick), wird die `refined`-Antwort **verworfen**; die Liste springt nie unter dem Cursor. Fußzeile: „N Treffer · 75 ms“, während `refined` aussteht „sofort · 75 ms“ mit pulsierendem Punkt, danach „verfeinert · 73 ms“. Daemon-Seite: Überholte Anfragen in der Warteschlange werden mit `Error("superseded …")` übersprungen, eine laufende Suche wird nicht abgebrochen. Budget: `p95 < 120 ms` für `fast` über die IPC (gemessen 82,7 ms auf `eval/public`, FEL-229).
+
+**Ergebnisliste und Foto-Streifen.**
+- ✅ Dichte Liste, `limit` 14: Zeile 1 Dateiname, Zeile 2 Badge vom Daemon (`PDF · S. 1 · Spanisch · Aug 2024`) + Snippet. Links Foto-Thumbnail oder farbiges Typ-Kürzel (PDF, Dokument, Tabelle, Folien), rechts Hotkey-Hinweis `⌘1`–`⌘9` und ggf. Pin-Symbol. Anfragewörter ab 3 Zeichen werden in Name und Snippet hervorgehoben (akzentgefaltet, Wortanfang).
+- **Foto-Streifen-Regel:** ✅ Nur wenn unter den Treffern **≥ 3 Fotos** sind **und mindestens eins in den Top 3** steht, erscheint oben ein Streifen „Fotos“ (max. 8 Kacheln mit Monat/Jahr), darunter „Dokumente“. Sonst bleiben Fotos in der normalen Liste an ihrem Rang. So reißt ein einzelnes Foto die Liste nicht auseinander, und Fotos weit unten springen nicht über ein besseres Dokument. Navigation und `⌘1–9` folgen der Anzeige (erst Streifen, dann Dokumente).
+- Der Streifen ist reine Darstellung. ⚠ FEL-232 muss deshalb den **Daemon-Rang** protokollieren, nicht die Anzeigeposition.
+
+**Vorschau-Spalte rechts.** ✅ Großes Thumbnail (Foto) bzw. Seitenausschnitt mit Snippet, Dateiname, Badge, „Gefunden über“-Chips aus `reasons` (`filename`, `folder`, `text`, `ocr`, `image_content`, `place`, `date`, `modality`, `provenance`; Text rendert der Daemon, z. B. „Text S. 1“, „Ort Bariloche“) und „Ort“ = Elternordner (Home als `~`). ⚠ Daemon füllt Snippets und `thumbnail_path` noch nicht (FEL-229/FEL-231); der Seitenausschnitt ist im Mock ein Platzhalter.
+
+**Tastenbelegung** (✅ in `app.js`; Modifier: macOS `⌘`/`⌥`, Windows `Ctrl`/`Alt`):
+
+| Taste | Wirkung |
+| --- | --- |
+| `↑` `↓` (im Foto-Streifen auch `←` `→` am Feldende) | Auswahl bewegen |
+| `Enter` / Doppelklick | Öffnen |
+| `⌘/Ctrl+Enter` | Im Finder/Explorer zeigen |
+| `⌘/Ctrl+1–9` | Treffer 1–9 direkt öffnen |
+| `Leertaste` | Schnellvorschau, **nur nachdem die Auswahl bewegt wurde** (sonst tippt sie ein Leerzeichen); macOS QuickLook, Windows eigene Bild-/PDF-Vorschau. `Leertaste`/`Esc` schließt |
+| `⌥P` / `Alt+P` | Anheften / lösen |
+| `⌘/Ctrl+C` (ohne Textauswahl im Feld) | Pfad kopieren |
+| `/` am Feldanfang · `Tab` · `⌫` im leeren Feld | Ordner wählen · übernehmen · Chip entfernen |
+| `Esc` | Leert Feld *und* Scope; ist beides leer, schließt das Fenster |
+
+⚠ Die Hinweise in Zeile und Fußzeile zeigen heute immer `⌘`/`⌥`; auf Windows müssen sie `Ctrl`/`Alt` zeigen (FEL-231). Die Tasten selbst funktionieren schon mit beiden.
+
+**Drag & Drop.** Treffer (Zeile oder Kachel) in andere Programme ziehen (Mail, Upload-Dialog, Explorer). ✅ Heute nur der Pfad als `text/plain`; ⚠ echtes Ziehen der Datei braucht einen nativen Drag aus der Tauri-Hülle (FEL-231).
+
+**Leeres Feld, Pins und Verlauf.** ✅ Ohne Eingabe zeigt das Fenster „Angeheftet“ und „Zuletzt geöffnet“ (nur Dateien, die über die Suche geöffnet oder gezeigt wurden, max. 5, Angeheftete nicht doppelt); gibt es beides nicht, bleibt nur das Suchfeld sichtbar. **Pins und Verlauf verändern das Ranking nicht** (Eval bleibt sauber): Ein angehefteter Treffer bekommt nur das Pin-Symbol. ⚠ Beides lebt heute nur im Speicher der WebView; es muss lokal im App-Datenordner liegen (enthält private Pfade, nie im Repo; FEL-231).
+
+**Leer- und Fehlerzustände.**
+- ✅ Daemon nicht erreichbar: „Der Suchdienst antwortet nicht. Läuft indexer-pur?“
+- ✅ Fehler vom Daemon (`IpcResponse::Error`): Meldung im Klartext, z. B. „Index wird noch aufgebaut“.
+- ✅ Keine Treffer: „Keine Treffer.“; mit Scope „Keine Treffer in „Fotos“.“ + Knopf **„Überall suchen“** (entfernt den Chip).
+- ✅ Kein Ordner passt: „Kein Ordner heißt „…“. Tippe weiter oder lösche den Schrägstrich, um normal zu suchen.“
+- ✅ Öffnen schlägt fehl: Hinweis „Konnte … nicht öffnen. Wurde die Datei verschoben?“
+- ⚠ Index-Aufbau mit Fortschritt (Pass 1 schon durchsuchbar, Pass 2 läuft) und „N Cloud-Platzhalter übersprungen“ (iCloud/OneDrive, nie herunterladen, §5): Dafür fehlt ein Feld im Vertrag (FEL-229/FEL-231).
+
+**Datenschutz.**
+- ✅ Keine Netzwerkzugriffe aus der WebView: CSP `default-src 'self'; img-src 'self' data: asset: http://asset.localhost; style-src 'self' 'unsafe-inline'; script-src 'self'`; keine externen Fonts, CDNs oder Telemetrie.
+- ✅ Einzige Tür nach außen ist `backend.js` → Tauri-Befehle → lokale IPC (Unix Domain Socket / Named Pipe, §6). `thumbnail_path` ist immer ein lokaler Pfad, nie eine URL, und kommt über das Tauri-Asset-Protokoll. ⚠ Der Asset-Scope muss auf den Thumbnail-Cache beschränkt sein, sonst kann die WebView beliebige Dateien lesen (FEL-231).
+- Mock und Fixture enthalten nur synthetische Daten. Geöffnete Treffer als Relevanz-Urteile nur nach `eval/personal/` (FEL-232, abschaltbar).
+
+**Barrierefreiheit.** ✅ `role="dialog"`, beschriftetes Eingabefeld, Chip-Knöpfe mit `aria-label`, sichtbarer Fokus an Chips, `prefers-reduced-motion`. ⚠ Liste und Streifen brauchen noch `listbox`/`option`-Rollen mit `aria-activedescendant`, damit Screenreader die Auswahl ansagen (FEL-231).
+
+**Offene Fragen (Vorschlag, Entscheidung Felix).**
+1. *Mehrere Ordner-Chips gleichzeitig?* **Vorschlag: nein, ein Chip.** Den häufigsten Fall (mehrere Ordner gleichen Namens) deckt schon „Alle „Fotos““ ab. Ein Chip hält das Bild „ich suche nur hier“ für Laien eindeutig; mehrere Chips würfen die Frage UND oder ODER auf. Der Vertrag (`scope: Vec<String>`) erlaubt mehrere Ordner später ohne IPC-Änderung, wenn FEL-232 (Anteil Scope-Suchen) Bedarf zeigt. Ein neues `/` ersetzt den bestehenden Chip (heutiges Verhalten).
+2. *Ordner-Vorschläge auch mitten in der Anfrage?* **Vorschlag: nur am Feldanfang** (heutiges Verhalten). Mitten im Text ist `/` mehrdeutig (`1/2019`, `und/oder`, eingefügte Pfade), und ein unerwartet aufklappendes Menü stört beim Tippen. Wer nachträglich einschränken will, setzt den Cursor an den Anfang und tippt `/`. Im Familien-Test beobachten, ob jemand `/` hinten versucht.
+3. *Leeres Feld mit Scope = „neueste Dateien im Ordner“?* **Vorschlag: ja**, als klar beschriftete Liste „Neueste in „Fotos““, sortiert nach Inhaltsdatum (EXIF-Aufnahmedatum für Fotos, sonst `date` wie im Vertrag), kein Relevanz-Ranking, ohne `refined`-Stufe. Damit ist ein gewählter Ordner sofort nützlich („die Fotos von letzter Woche“). ⚠ Heute schickt die UI dann eine Suche mit leerer `query` plus Scope; was der Daemon antwortet, ist undefiniert. Nötig: Regel im Daemon (leere Anfrage + Scope → nach Datum absteigend) und in FEL-232 diese Öffnungen nicht als Antwort auf eine Anfrage werten. Ohne Scope bleibt das leere Feld bei Pins/Verlauf.
 
 ---
 

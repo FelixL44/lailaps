@@ -1,7 +1,8 @@
 //! Local-only IPC transport for `indexer-pur` (AGENTS.md Rule 2 & PLAN.md §6).
 //!
 //! - **macOS / Unix:** Unix Domain Socket (`0600` permissions inside a `0700` directory)
-//! - **Windows:** Local Named Pipe (`\\.\pipe\indexer-pur-<user>`) with `reject_remote_clients(true)`
+//! - **Windows:** Local Named Pipe (`\\.\pipe\indexer-pur-<user>`) with `reject_remote_clients(true)`,
+//!   a DACL for the current user only, and a client check that the server runs as that user
 //!
 //! Zero TCP/IP or network listeners exist in this crate.
 
@@ -193,10 +194,14 @@ pub async fn send_request(endpoint: &str, request: &IpcRequest) -> Result<IpcRes
 
     #[cfg(windows)]
     {
+        use std::os::windows::io::AsRawHandle;
         use tokio::net::windows::named_pipe::ClientOptions;
         let mut client = ClientOptions::new()
             .open(endpoint)
             .with_context(|| format!("Failed to connect to Named Pipe {endpoint}"))?;
+        if !indexer_os::pipe_server_is_current_user(client.as_raw_handle())? {
+            bail!("Named Pipe {endpoint} is served by another user's process; refusing to send");
+        }
         write_frame(&mut client, request).await?;
         let resp: IpcResponse = read_frame(&mut client).await?;
         return Ok(resp);
@@ -275,11 +280,19 @@ where
     {
         use tokio::net::windows::named_pipe::ServerOptions;
 
-        let mut server = ServerOptions::new()
-            .first_pipe_instance(true)
-            .reject_remote_clients(true)
-            .create(endpoint)
-            .with_context(|| format!("Failed to create Named Pipe {endpoint}"))?;
+        let create = |first: bool| -> Result<_> {
+            indexer_os::with_current_user_only_security_attributes(|attrs| {
+                // SAFETY: `attrs` is a valid SECURITY_ATTRIBUTES* for the duration of this call.
+                unsafe {
+                    ServerOptions::new()
+                        .first_pipe_instance(first)
+                        .reject_remote_clients(true)
+                        .create_with_security_attributes_raw(endpoint, attrs)
+                }
+            })?
+            .with_context(|| format!("Failed to create Named Pipe {endpoint}"))
+        };
+        let mut server = create(true)?;
 
         loop {
             tokio::select! {
@@ -291,9 +304,7 @@ where
                 res = server.connect() => {
                     res?;
                     let mut connected = server;
-                    server = ServerOptions::new()
-                        .reject_remote_clients(true)
-                        .create(endpoint)?;
+                    server = create(false)?;
                     let h = Arc::clone(&handler);
                     let tx = shutdown_tx.clone();
                     tokio::spawn(async move {
