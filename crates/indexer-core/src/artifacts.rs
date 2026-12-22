@@ -234,6 +234,19 @@ pub fn verify_single_artifact(root_dir: &Path, spec: &ArtifactSpec) -> Result<Ar
     })
 }
 
+/// Opt-in `S7` ceiling models (`setup --ceiling`): never part of the default install or of
+/// `verify_all_artifacts`, because the product never loads them.
+pub const CEILING_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
+    id: "qwen3-embedding-4b-q8_0",
+    group: "qwen3-embedding",
+    target_rel_path: "models/qwen3-embedding/Qwen3-Embedding-4B-Q8_0.gguf",
+    expected_size_bytes: 4_279_660_224,
+    expected_sha256: "b60ae5ce2dd6a0b77f82cadf21def1f310a3e10cde380ad0081b07a9d416949d",
+    source: ArtifactSource::RemoteHttps {
+        url: "https://huggingface.co/Qwen/Qwen3-Embedding-4B-GGUF/resolve/f4602530db1d980e16da9d7d3a70294cf5c190be/Qwen3-Embedding-4B-Q8_0.gguf",
+    },
+}];
+
 /// Offline verification of all SHA-256-pinned runtime artifacts.
 pub fn verify_all_artifacts(root_dir: &Path) -> Result<Vec<ArtifactVerification>> {
     let mut out = Vec::with_capacity(PINNED_ARTIFACTS.len());

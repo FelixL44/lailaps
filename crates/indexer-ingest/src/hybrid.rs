@@ -49,6 +49,8 @@ pub enum HybridMode {
     PriorsEvent,
     /// `S5-priors` + cross-encoder over the top `depth` candidates (5, 10 or 20).
     Rerank { depth: usize, routed: bool },
+    /// `S7` ceiling: `S5-priors` with the Qwen3-Embedding-4B dense channel (eval only).
+    Ceiling4b,
 }
 
 impl HybridMode {
@@ -64,11 +66,19 @@ impl HybridMode {
             Self::Rerank { depth: 5, routed: true } => "S6-routed-k5",
             Self::Rerank { depth: 10, routed: true } => "S6-routed-k10",
             Self::Rerank { routed: true, .. } => "S6-routed-k20",
+            Self::Ceiling4b => "S7-hybrid-4b",
         }
     }
 
     pub fn needs_calibration(self) -> bool {
         !matches!(self, Self::Rrf)
+    }
+
+    fn dense_config(self) -> DenseStageConfig {
+        match self {
+            Self::Ceiling4b => DenseStageConfig::S7_QWEN3_4B,
+            _ => DenseStageConfig::S3_SPLIT_CONTEXT,
+        }
     }
 }
 
@@ -223,7 +233,7 @@ impl HybridIndex {
         }
         let indexed_files = meta.len();
 
-        let dense_cfg = DenseStageConfig::S3_SPLIT_CONTEXT;
+        let dense_cfg = mode.dense_config();
         let embedder = TextEmbedder::load(workspace_root, dense_cfg.model, dense_cfg.dims)?;
         let dense = DenseTextIndex::build_from_outcomes(&outcomes, embedder, dense_cfg, Instant::now())?;
         let b3_dir = persist_dir.map(|d| d.join("b3"));
@@ -306,7 +316,7 @@ impl HybridIndex {
                     .with_context(|| format!("No search index in {} – run `indexer-pur build` first", dir.display()))?,
             )?;
         let b3 = B3FulltextIndex::open(&dir.join("b3"))?;
-        let dense = DenseTextIndex::open(dir, workspace_root, DenseStageConfig::S3_SPLIT_CONTEXT)?;
+        let dense = DenseTextIndex::open(dir, workspace_root, mode.dense_config())?;
         let siglip = SiglipEncoder::load(workspace_root, false)?;
         let photo_index = Index::new(&IndexOptions {
             dimensions: indexer_search::SIGLIP_DIMS,
@@ -536,7 +546,7 @@ impl HybridIndex {
                         HybridMode::PriorsMtime => {
                             *prior += TIME_PRIOR_LOGIT * f32::from(time_agreement(&time, meta.mtime_date.as_deref()));
                         }
-                        HybridMode::PriorsEvent | HybridMode::Rerank { .. } => {
+                        HybridMode::PriorsEvent | HybridMode::Rerank { .. } | HybridMode::Ceiling4b => {
                             *prior += TIME_PRIOR_LOGIT * f32::from(time_agreement(&time, meta.event_date.as_deref()));
                             if places.iter().any(|t| meta.places.contains(t)) {
                                 *prior += GEO_PRIOR_LOGIT;

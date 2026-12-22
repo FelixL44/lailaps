@@ -1,0 +1,157 @@
+{
+  "stage_id": "S7-hybrid-4b",
+  "dataset_name": "public",
+  "split_evaluated": "dev",
+  "timestamp_unix": 1797939482,
+  "overall": {
+    "query_count": 30,
+    "recall_at_1": 0.8,
+    "recall_at_5": 1.0,
+    "recall_at_20": 1.0,
+    "lenient_recall_at_5": 1.0,
+    "mrr_at_10": 0.8833333333333333,
+    "ndcg_at_5": 0.9015193424023099,
+    "ndcg_at_10": 0.9015193424023099
+  },
+  "by_primary_slice": {
+    "cross_lingual": {
+      "query_count": 5,
+      "recall_at_1": 0.8,
+      "recall_at_5": 1.0,
+      "recall_at_20": 1.0,
+      "lenient_recall_at_5": 1.0,
+      "mrr_at_10": 0.8666666666666666,
+      "ndcg_at_5": 0.9063461255990612,
+      "ndcg_at_10": 0.9063461255990612
+    },
+    "exact_nav": {
+      "query_count": 5,
+      "recall_at_1": 1.0,
+      "recall_at_5": 1.0,
+      "recall_at_20": 1.0,
+      "lenient_recall_at_5": 1.0,
+      "mrr_at_10": 1.0,
+      "ndcg_at_5": 1.0,
+      "ndcg_at_10": 1.0
+    },
+    "opaque_name": {
+      "query_count": 5,
+      "recall_at_1": 0.8,
+      "recall_at_5": 1.0,
+      "recall_at_20": 1.0,
+      "lenient_recall_at_5": 1.0,
+      "mrr_at_10": 0.9,
+      "ndcg_at_5": 0.9261859507142916,
+      "ndcg_at_10": 0.9261859507142916
+    },
+    "photos_visual": {
+      "query_count": 5,
+      "recall_at_1": 0.2,
+      "recall_at_5": 1.0,
+      "recall_at_20": 1.0,
+      "lenient_recall_at_5": 1.0,
+      "mrr_at_10": 0.5333333333333333,
+      "ndcg_at_5": 0.6533020285857526,
+      "ndcg_at_10": 0.6533020285857526
+    },
+    "scans_and_doc_photos": {
+      "query_count": 5,
+      "recall_at_1": 1.0,
+      "recall_at_5": 1.0,
+      "recall_at_20": 1.0,
+      "lenient_recall_at_5": 1.0,
+      "mrr_at_10": 1.0,
+      "ndcg_at_5": 1.0,
+      "ndcg_at_10": 1.0
+    },
+    "temporal_and_geo": {
+      "query_count": 5,
+      "recall_at_1": 1.0,
+      "recall_at_5": 1.0,
+      "recall_at_20": 1.0,
+      "lenient_recall_at_5": 1.0,
+      "mrr_at_10": 1.0,
+      "ndcg_at_5": 0.9232819495147545,
+      "ndcg_at_10": 0.9232819495147545
+    }
+  },
+  "by_multi_slice": {
+    "cross_lingual": {
+      "query_count": 5,
+      "recall_at_1": 0.8,
+      "recall_at_5": 1.0,
+      "recall_at_20": 1.0,
+      "lenient_recall_at_5": 1.0,
+      "mrr_at_10": 0.8666666666666666,
+      "ndcg_at_5": 0.9063461255990612,
+      "ndcg_at_10": 0.9063461255990612
+    },
+    "exact_nav": {
+      "query_count": 5,
+      "recall_at_1": 1.0,
+      "recall_at_5": 1.0,
+      "recall_at_20": 1.0,
+      "lenient_recall_at_5": 1.0,
+      "mrr_at_10": 1.0,
+      "ndcg_at_5": 1.0,
+      "ndcg_at_10": 1.0
+    },
+    "opaque_name": {
+      "query_count": 18,
+      "recall_at_1": 0.7222222222222222,
+      "recall_at_5": 1.0,
+      "recall_at_20": 1.0,
+      "lenient_recall_at_5": 1.0,
+      "mrr_at_10": 0.8425925925925927,
+      "ndcg_at_5": 0.8638838450420744,
+      "ndcg_at_10": 0.8638838450420744
+    },
+    "photos_visual": {
+      "query_count": 8,
+      "recall_at_1": 0.5,
+      "recall_at_5": 1.0,
+      "recall_at_20": 1.0,
+      "lenient_recall_at_5": 1.0,
+      "mrr_at_10": 0.7083333333333333,
+      "ndcg_at_5": 0.7398724321482354,
+      "ndcg_at_10": 0.7398724321482354
+    },
+    "scans_and_doc_photos": {
+      "query_count": 5,
+      "recall_at_1": 1.0,
+      "recall_at_5": 1.0,
+      "recall_at_20": 1.0,
+      "lenient_recall_at_5": 1.0,
+      "mrr_at_10": 1.0,
+      "ndcg_at_5": 1.0,
+      "ndcg_at_10": 1.0
+    },
+    "temporal_and_geo": {
+      "query_count": 5,
+      "recall_at_1": 1.0,
+      "recall_at_5": 1.0,
+      "recall_at_20": 1.0,
+      "lenient_recall_at_5": 1.0,
+      "mrr_at_10": 1.0,
+      "ndcg_at_5": 0.9232819495147545,
+      "ndcg_at_10": 0.9232819495147545
+    }
+  },
+  "latency": {
+    "query_count": 30,
+    "cold_wake_ms": 211.90679200000002,
+    "warm_p50_ms": 198.058375,
+    "warm_p95_ms": 234.61625,
+    "warm_p99_ms": 248.191833,
+    "warm_mean_ms": 204.93688779310347
+  },
+  "system_cost": {
+    "phys_footprint_mib": 1243.4117431640625,
+    "peak_index_ram_mib": 1327.4899826049805,
+    "index_disk_mib": 13.41433334350586,
+    "kb_per_file": 4.578759114583334,
+    "corpus_files": 3000,
+    "docs_per_min": 113.62486466882689,
+    "photos_per_min": 852.9614042962113
+  }
+}

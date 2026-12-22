@@ -84,6 +84,9 @@ pub fn render_markdown_report(report: &EvalRunReport) -> String {
             ram
         ));
     }
+    if let Some(ram) = report.system_cost.resident_mib {
+        out.push_str(&format!("| Resident incl. mmap'd model weights | {ram:.2} MiB | — |\n"));
+    }
     out.push_str(&format!(
         "| Corpus files | {} | — |\n",
         report.system_cost.corpus_files

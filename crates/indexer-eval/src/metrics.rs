@@ -105,6 +105,9 @@ fn percentile_sorted(sorted: &[f64], q: f64) -> f64 {
 pub struct SystemCostSummary {
     /// Physical RAM footprint (`ri_phys_footprint` on macOS / Private Working Set on Windows).
     pub phys_footprint_mib: Option<f64>,
+    /// Resident set incl. memory-mapped model weights (what the warm models really occupy).
+    #[serde(default)]
+    pub resident_mib: Option<f64>,
     pub peak_index_ram_mib: Option<f64>,
     pub index_disk_mib: Option<f64>,
     pub kb_per_file: Option<f64>,

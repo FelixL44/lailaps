@@ -42,6 +42,8 @@ pub const QWEN3_QUERY_INSTRUCTION: &str =
 pub enum EmbeddingModelKind {
     BgeM3,
     Qwen3Embedding06B,
+    /// `S7` ceiling only (opt-in `setup --ceiling`), never loaded by the product.
+    Qwen3Embedding4B,
     /// Cross-encoder (`S6`, FEL-202): RANK pooling over the yes/no classifier head.
     Qwen3Reranker06B,
 }
@@ -51,6 +53,7 @@ impl EmbeddingModelKind {
         match self {
             Self::BgeM3 => "models/bge-m3/bge-m3-q8_0.gguf",
             Self::Qwen3Embedding06B => "models/qwen3-embedding/Qwen3-Embedding-0.6B-Q8_0.gguf",
+            Self::Qwen3Embedding4B => "models/qwen3-embedding/Qwen3-Embedding-4B-Q8_0.gguf",
             Self::Qwen3Reranker06B => "models/qwen3-reranker/qwen3-reranker-0.6b-q8_0.gguf",
         }
     }
@@ -59,13 +62,19 @@ impl EmbeddingModelKind {
         match self {
             Self::BgeM3 => "bge-m3-q8_0",
             Self::Qwen3Embedding06B => "qwen3-embedding-0.6b-q8_0",
+            Self::Qwen3Embedding4B => "qwen3-embedding-4b-q8_0",
             Self::Qwen3Reranker06B => "qwen3-reranker-0.6b-q8_0",
         }
     }
 
     /// Decoder models keep a KV cache that must be cleared between independent sequences.
     fn is_causal(self) -> bool {
-        matches!(self, Self::Qwen3Embedding06B | Self::Qwen3Reranker06B)
+        matches!(self, Self::Qwen3Embedding06B | Self::Qwen3Embedding4B | Self::Qwen3Reranker06B)
+    }
+
+    /// Qwen3-Embedding family: last-token pooling over an appended EOS, instruction on queries.
+    fn is_qwen_embedding(self) -> bool {
+        matches!(self, Self::Qwen3Embedding06B | Self::Qwen3Embedding4B)
     }
 }
 
@@ -162,7 +171,7 @@ impl TextEmbedder {
     pub fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
         match self.kind {
             EmbeddingModelKind::BgeM3 | EmbeddingModelKind::Qwen3Reranker06B => self.embed_raw(query),
-            EmbeddingModelKind::Qwen3Embedding06B => {
+            EmbeddingModelKind::Qwen3Embedding06B | EmbeddingModelKind::Qwen3Embedding4B => {
                 self.embed_raw(&format!("Instruct: {QWEN3_QUERY_INSTRUCTION}\nQuery:{query}"))
             }
         }
@@ -174,7 +183,7 @@ impl TextEmbedder {
         let mut tokens = vocab.tokenize(text.as_bytes(), true, false);
         tokens.truncate(EMBED_MAX_TOKENS);
         // Qwen3-Embedding pools the final <|endoftext|>; add it if the GGUF tokenizer did not.
-        if self.kind == EmbeddingModelKind::Qwen3Embedding06B && tokens.last() != Some(&vocab.eos()) {
+        if self.kind.is_qwen_embedding() && tokens.last() != Some(&vocab.eos()) {
             if tokens.len() == EMBED_MAX_TOKENS {
                 tokens.pop();
             }

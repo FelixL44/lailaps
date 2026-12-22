@@ -11,7 +11,7 @@ pub mod storage;
 
 pub use artifacts::{
     unpack_bundled_gzip_artifact, verify_all_artifacts, verify_file_sha256, ArtifactSource,
-    ArtifactSpec, ArtifactStatus, ArtifactVerification, PINNED_ARTIFACTS,
+    ArtifactSpec, ArtifactStatus, ArtifactVerification, CEILING_ARTIFACTS, PINNED_ARTIFACTS,
 };
 pub use offline::{enforce_offline_runtime, verify_offline_env, OfflineRuntimeReport};
 pub use paths::RuntimePaths;

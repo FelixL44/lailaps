@@ -30,19 +30,20 @@ def render_comparison_markdown(reports: list[dict]) -> str:
         "",
         "## 1. Overall Quality, Latency & Footprint",
         "",
-        "| Stage | R@1 | R@5 | R@20 | MRR@10 | NDCG@5 | Warm p50 | Warm p95 | RAM (MiB) | Index (MiB) |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Stage | R@1 | R@5 | R@20 | MRR@10 | NDCG@5 | Warm p50 | Warm p95 | RAM (MiB) | Resident (MiB) | Index (MiB) |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for r in reports:
         ov = r["overall"]
         lat = r["latency"]
         sc = r["system_cost"]
         ram = f"{sc['phys_footprint_mib']:.1f}" if sc.get("phys_footprint_mib") is not None else "—"
+        res = f"{sc['resident_mib']:.1f}" if sc.get("resident_mib") is not None else "—"
         disk = f"{sc['index_disk_mib']:.2f}" if sc.get("index_disk_mib") is not None else "—"
         lines.append(
             f"| `{r['stage_id']}` | **{ov['recall_at_1']:.3f}** | {ov['recall_at_5']:.3f} | "
             f"{ov['recall_at_20']:.3f} | {ov['mrr_at_10']:.3f} | {ov['ndcg_at_5']:.3f} | "
-            f"{lat['warm_p50_ms']:.2f} ms | {lat['warm_p95_ms']:.2f} ms | {ram} | {disk} |"
+            f"{lat['warm_p50_ms']:.2f} ms | {lat['warm_p95_ms']:.2f} ms | {ram} | {res} | {disk} |"
         )
 
     lines.extend([

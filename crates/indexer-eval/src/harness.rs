@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
-use indexer_os::current_memory_footprint_bytes;
+use indexer_os::{current_memory_footprint_bytes, current_resident_bytes};
 
 use crate::corpus::CorpusHashIndex;
 use crate::metrics::{
@@ -163,6 +163,7 @@ pub fn run_evaluation(
         current_memory_footprint_bytes().map(|b| b as f64 / (1024.0 * 1024.0));
     let mut system_cost = system.system_cost_override().unwrap_or_default();
     system_cost.phys_footprint_mib = phys_footprint_mib;
+    system_cost.resident_mib = current_resident_bytes().map(|b| b as f64 / (1024.0 * 1024.0));
     system_cost.corpus_files = corpus.len();
 
     Ok(EvalRunReport {

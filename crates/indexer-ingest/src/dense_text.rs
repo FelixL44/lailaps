@@ -80,6 +80,13 @@ impl DenseStageConfig {
         dims: None,
         repr: DenseRepresentation::SplitContext,
     };
+    /// `S7` ceiling: identical to `S3_SPLIT_CONTEXT` except the 4B model (native 2560d).
+    pub const S7_QWEN3_4B: Self = Self {
+        stage_id: "S7-qwen3-4b-split-context",
+        model: EmbeddingModelKind::Qwen3Embedding4B,
+        dims: None,
+        repr: DenseRepresentation::SplitContext,
+    };
 
     pub fn with_dims(mut self, dims: Option<usize>) -> Self {
         self.dims = dims;

@@ -7,13 +7,13 @@ use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
 use indexer_core::{
     artifacts::verify_single_artifact, unpack_bundled_gzip_artifact, verify_all_artifacts,
-    ArtifactSource, ArtifactSpec, ArtifactStatus, RuntimePaths, PINNED_ARTIFACTS,
+    ArtifactSource, ArtifactSpec, ArtifactStatus, RuntimePaths, CEILING_ARTIFACTS, PINNED_ARTIFACTS,
 };
 use sha2::{Digest, Sha256};
 
 /// Explicit setup workflow (AGENTS.md Rule 2): the ONLY place in `indexer-pur` allowed to make
 /// outbound HTTPS requests, strictly to immutable commit-pinned artifact URLs with SHA-256 checks.
-pub async fn run_setup(paths: &RuntimePaths, verify_only: bool) -> Result<()> {
+pub async fn run_setup(paths: &RuntimePaths, verify_only: bool, ceiling: bool) -> Result<()> {
     println!(
         "==> indexer-pur setup (root: {}, verify_only: {})",
         paths.root_dir.display(),
@@ -54,13 +54,15 @@ pub async fn run_setup(paths: &RuntimePaths, verify_only: bool) -> Result<()> {
         .context("Failed to initialize TLS HTTP client for setup")?;
 
     let started = Instant::now();
-    for (idx, spec) in PINNED_ARTIFACTS.iter().enumerate() {
+    let ceiling_specs: &[ArtifactSpec] = if ceiling { CEILING_ARTIFACTS } else { &[] };
+    let total = PINNED_ARTIFACTS.len() + ceiling_specs.len();
+    for (idx, spec) in PINNED_ARTIFACTS.iter().chain(ceiling_specs).enumerate() {
         let check = verify_single_artifact(&paths.root_dir, spec)?;
         if check.status == ArtifactStatus::Verified {
             println!(
                 "  [{:>2}/{}] [CACHED] {:26} ({:.2} MiB, sha256={}…)",
                 idx + 1,
-                PINNED_ARTIFACTS.len(),
+                total,
                 spec.id,
                 spec.expected_size_bytes as f64 / (1024.0 * 1024.0),
                 &spec.expected_sha256[..12]
@@ -73,20 +75,23 @@ pub async fn run_setup(paths: &RuntimePaths, verify_only: bool) -> Result<()> {
                 println!(
                     "  [{:>2}/{}] [UNPACK] {:26} -> {}",
                     idx + 1,
-                    PINNED_ARTIFACTS.len(),
+                    total,
                     spec.id,
                     spec.target_rel_path
                 );
                 unpack_bundled_gzip_artifact(&paths.root_dir, spec)?;
             }
             ArtifactSource::RemoteHttps { url } => {
-                download_and_verify_https(&client, &paths.root_dir, idx + 1, spec, url).await?;
+                download_and_verify_https(&client, &paths.root_dir, (idx + 1, total), spec, url).await?;
             }
         }
     }
 
-    // Final offline verification pass across all 10 artifacts
-    let final_checks = verify_all_artifacts(&paths.root_dir)?;
+    // Final offline verification pass across every requested artifact
+    let mut final_checks = verify_all_artifacts(&paths.root_dir)?;
+    for spec in ceiling_specs {
+        final_checks.push(verify_single_artifact(&paths.root_dir, spec)?);
+    }
     for r in &final_checks {
         if !r.status.is_verified() {
             bail!("Post-setup verification failed for {}: {:?}", r.id, r.status);
@@ -95,6 +100,7 @@ pub async fn run_setup(paths: &RuntimePaths, verify_only: bool) -> Result<()> {
 
     let total_mib: f64 = PINNED_ARTIFACTS
         .iter()
+        .chain(ceiling_specs)
         .map(|s| s.expected_size_bytes as f64)
         .sum::<f64>()
         / (1024.0 * 1024.0);
@@ -102,7 +108,7 @@ pub async fn run_setup(paths: &RuntimePaths, verify_only: bool) -> Result<()> {
         "==> Setup complete in {:.1}s: {}/{} artifacts SHA-256 verified ({:.1} MiB total).",
         started.elapsed().as_secs_f64(),
         final_checks.len(),
-        PINNED_ARTIFACTS.len(),
+        total,
         total_mib
     );
     Ok(())
@@ -111,7 +117,7 @@ pub async fn run_setup(paths: &RuntimePaths, verify_only: bool) -> Result<()> {
 async fn download_and_verify_https(
     client: &reqwest::Client,
     root_dir: &Path,
-    ordinal: usize,
+    (ordinal, total): (usize, usize),
     spec: &ArtifactSpec,
     url: &str,
 ) -> Result<()> {
@@ -125,7 +131,7 @@ async fn download_and_verify_https(
     println!(
         "  [{:>2}/{}] [FETCH ] {:26} ({:.2} MiB)",
         ordinal,
-        PINNED_ARTIFACTS.len(),
+        total,
         spec.id,
         mib
     );

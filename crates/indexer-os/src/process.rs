@@ -48,14 +48,28 @@ pub fn enter_background_indexing_mode() -> Result<()> {
     }
 }
 
-/// Returns the true physical memory footprint of the current process in bytes:
+/// Returns the private physical memory footprint of the current process in bytes:
 /// - macOS: `rusage_info_v4.ri_phys_footprint` via `proc_pid_rusage` (matches Activity Monitor)
 /// - Windows: `PROCESS_MEMORY_COUNTERS_EX.PrivateUsage` via `K32GetProcessMemoryInfo`
+///
+/// Excludes clean file-backed pages, i.e. mmap'd GGUF weights; see [`current_resident_bytes`].
 pub fn current_memory_footprint_bytes() -> Option<u64> {
+    memory_counters().map(|(footprint, _)| footprint)
+}
+
+/// Resident set incl. memory-mapped model weights (macOS `ri_resident_size`, Windows
+/// `WorkingSetSize`): the RAM the process actually occupies while its models are warm.
+pub fn current_resident_bytes() -> Option<u64> {
+    memory_counters().map(|(_, resident)| resident)
+}
+
+/// (private footprint, resident size) in bytes.
+fn memory_counters() -> Option<(u64, u64)> {
     #[cfg(target_os = "macos")]
     {
         const RUSAGE_INFO_V4: libc::c_int = 4;
         const RUSAGE_V4_SIZE: usize = 296;
+        const RI_RESIDENT_SIZE_OFFSET: usize = 64;
         const RI_PHYS_FOOTPRINT_OFFSET: usize = 72;
 
         unsafe extern "C" {
@@ -81,9 +95,12 @@ pub fn current_memory_footprint_bytes() -> Option<u64> {
         if rc != 0 {
             return None;
         }
-        let mut bytes = [0u8; 8];
-        bytes.copy_from_slice(&buf.0[RI_PHYS_FOOTPRINT_OFFSET..RI_PHYS_FOOTPRINT_OFFSET + 8]);
-        return Some(u64::from_ne_bytes(bytes));
+        let field = |off: usize| {
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&buf.0[off..off + 8]);
+            u64::from_ne_bytes(bytes)
+        };
+        return Some((field(RI_PHYS_FOOTPRINT_OFFSET), field(RI_RESIDENT_SIZE_OFFSET)));
     }
 
     #[cfg(target_os = "windows")]
@@ -104,7 +121,7 @@ pub fn current_memory_footprint_bytes() -> Option<u64> {
                 cb,
             ) != 0
             {
-                return Some(pmc.PrivateUsage as u64);
+                return Some((pmc.PrivateUsage as u64, pmc.WorkingSetSize as u64));
             }
         }
         return None;
