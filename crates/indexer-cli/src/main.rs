@@ -113,7 +113,7 @@ enum Commands {
         /// Root directory of the evaluated file/photo corpus.
         #[arg(long)]
         corpus: PathBuf,
-        /// Retrieval stage to evaluate (`b0`–`b3`, `s1`, `s2-1024`, `s2-512`, `s3-doc-vector`, `s3-split-context`, `s4-rrf`, `s4-calibrated`, `s5-mtime`, `s5-priors`, `oracle`, `null`, `filename-probe`).
+        /// Retrieval stage to evaluate (`b0`–`b3`, `s1`, `s2-1024`, `s2-512`, `s3-doc-vector`, `s3-split-context`, `s4-rrf`, `s4-calibrated`, `s5-mtime`, `s5-priors`, `s6-rerank-k5|k10|k20`, `s6-routed-k5|k10`, `oracle`, `null`, `filename-probe`).
         #[arg(long, value_enum, default_value_t = EvalStageArg::B2)]
         stage: EvalStageArg,
         /// Dataset split to evaluate (`dev` by default; `test` is frozen per AGENTS.md Rule 4).
@@ -169,6 +169,16 @@ enum EvalStageArg {
     S4Calibrated,
     S5Mtime,
     S5Priors,
+    #[value(name = "s6-rerank-k5")]
+    S6RerankK5,
+    #[value(name = "s6-rerank-k10")]
+    S6RerankK10,
+    #[value(name = "s6-rerank-k20")]
+    S6RerankK20,
+    #[value(name = "s6-routed-k5")]
+    S6RoutedK5,
+    #[value(name = "s6-routed-k10")]
+    S6RoutedK10,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -724,6 +734,20 @@ fn run_eval_cmd(
         }
         EvalStageArg::S5Priors => {
             hybrid_stage(corpus_dir, paths, HybridMode::PriorsEvent, &queries, out_json.as_ref())?
+        }
+        EvalStageArg::S6RerankK5
+        | EvalStageArg::S6RerankK10
+        | EvalStageArg::S6RerankK20
+        | EvalStageArg::S6RoutedK5
+        | EvalStageArg::S6RoutedK10 => {
+            let (depth, routed) = match stage {
+                EvalStageArg::S6RerankK5 => (5, false),
+                EvalStageArg::S6RerankK10 => (10, false),
+                EvalStageArg::S6RerankK20 => (20, false),
+                EvalStageArg::S6RoutedK5 => (5, true),
+                _ => (10, true),
+            };
+            hybrid_stage(corpus_dir, paths, HybridMode::Rerank { depth, routed }, &queries, out_json.as_ref())?
         }
     };
 

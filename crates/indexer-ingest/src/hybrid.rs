@@ -11,6 +11,11 @@
 //!                    query-modality gate, combined as noisy-OR of calibrated probabilities
 //! - `S5-mtime`       `S4-calibrated` + time prior on file `mtime` (the naive baseline)
 //! - `S5-priors`      `S4-calibrated` + time prior on content/EXIF date + offline-geo prior
+//! - `S6-rerank-kN`   `S5-priors` + `Qwen3-Reranker-0.6B` over the top-N fused candidates; its
+//!                    calibrated probability replaces the dense bi-encoder evidence of those
+//!                    candidates (BM25 lexical evidence, photo evidence and priors are kept)
+//! - `S6-routed-kN`   `S6-rerank-kN` behind a confidence router: if the first-stage top-1 leads
+//!                    by ≥ τ logits, the reranker is skipped (τ fitted on `dev`)
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -21,7 +26,7 @@ use indexer_os::current_memory_footprint_bytes;
 use indexer_search::priors::{
     parse_modality, parse_time, query_place_candidates, time_agreement, QueryModality,
 };
-use indexer_search::{ascii_fold_lowercase, SearchResultHit, SiglipEncoder, TextEmbedder};
+use indexer_search::{ascii_fold_lowercase, EmbeddingModelKind, SearchResultHit, SiglipEncoder, TextEmbedder};
 use serde::{Deserialize, Serialize};
 use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 
@@ -33,6 +38,8 @@ const RRF_K: f32 = 60.0;
 /// Log-odds bonus/penalty of the `S5` priors (fixed, not tuned on dev).
 const TIME_PRIOR_LOGIT: f32 = 1.2;
 const GEO_PRIOR_LOGIT: f32 = 1.0;
+/// Body words stored per file for the cross-encoder (it reads ≤ `RERANK_MAX_DOC_TOKENS` anyway).
+const RERANK_TEXT_WORDS: usize = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HybridMode {
@@ -40,6 +47,8 @@ pub enum HybridMode {
     Calibrated,
     PriorsMtime,
     PriorsEvent,
+    /// `S5-priors` + cross-encoder over the top `depth` candidates (5, 10 or 20).
+    Rerank { depth: usize, routed: bool },
 }
 
 impl HybridMode {
@@ -49,6 +58,12 @@ impl HybridMode {
             Self::Calibrated => "S4-hybrid-calibrated",
             Self::PriorsMtime => "S5-priors-mtime",
             Self::PriorsEvent => "S5-priors-event-geo",
+            Self::Rerank { depth: 5, routed: false } => "S6-rerank-k5",
+            Self::Rerank { depth: 10, routed: false } => "S6-rerank-k10",
+            Self::Rerank { routed: false, .. } => "S6-rerank-k20",
+            Self::Rerank { depth: 5, routed: true } => "S6-routed-k5",
+            Self::Rerank { depth: 10, routed: true } => "S6-routed-k10",
+            Self::Rerank { routed: true, .. } => "S6-routed-k20",
         }
     }
 
@@ -62,6 +77,8 @@ pub enum Channel {
     Bm25,
     Dense,
     Photo,
+    /// Cross-encoder yes/no log-odds (`S6` only; fitted after the three first-stage channels).
+    Rerank,
 }
 
 const CHANNELS: [Channel; 3] = [Channel::Bm25, Channel::Dense, Channel::Photo];
@@ -71,7 +88,7 @@ impl Channel {
     fn feature(self, score: f32) -> f32 {
         match self {
             Self::Bm25 => score.max(0.0).ln_1p(),
-            Self::Dense | Self::Photo => score,
+            Self::Dense | Self::Photo | Self::Rerank => score,
         }
     }
 
@@ -93,6 +110,9 @@ pub struct Calibration {
     pub params: HashMap<Channel, (f32, f32)>,
     pub fitted_on_queries: usize,
     pub samples: HashMap<Channel, (usize, usize)>,
+    /// `S6-routed`: skip the reranker when first-stage top-1 leads top-2 by at least this logit gap.
+    #[serde(default)]
+    pub router_margin: Option<f32>,
 }
 
 impl Calibration {
@@ -108,6 +128,7 @@ impl Calibration {
             ]),
             fitted_on_queries: 30,
             samples: HashMap::new(),
+            router_margin: None,
         }
     }
 }
@@ -133,6 +154,9 @@ struct DocMeta {
     event_date: Option<String>,
     mtime_date: Option<String>,
     places: HashSet<String>,
+    /// Identity header + body start for the `S6` cross-encoder (empty in pre-FEL-202 indexes).
+    #[serde(default)]
+    rerank_text: String,
 }
 
 pub struct HybridIndex {
@@ -140,6 +164,7 @@ pub struct HybridIndex {
     b3: B3FulltextIndex,
     dense: DenseTextIndex,
     siglip: SiglipEncoder,
+    reranker: Option<TextEmbedder>,
     photo_index: Index,
     photo_keys: Vec<String>,
     meta: HashMap<String, DocMeta>,
@@ -191,6 +216,7 @@ impl HybridIndex {
                     .filter(|t| t.len() >= 4)
                     .map(str::to_string)
                     .collect(),
+                rerank_text: rerank_text(&d.header, &d.body),
             });
         }
         let indexed_files = meta.len();
@@ -260,6 +286,7 @@ impl HybridIndex {
             b3,
             dense,
             siglip,
+            reranker: load_reranker(mode, workspace_root)?,
             photo_index,
             photo_keys,
             meta,
@@ -293,6 +320,7 @@ impl HybridIndex {
             b3,
             dense,
             siglip,
+            reranker: load_reranker(mode, workspace_root)?,
             photo_index,
             photo_keys,
             meta,
@@ -336,7 +364,45 @@ impl HybridIndex {
             cal.samples.insert(ch, (xs.len(), pos));
             cal.params.insert(ch, fit_platt(&xs));
         }
+        if let HybridMode::Rerank { depth, routed } = self.mode {
+            // Second pass: rerank the calibrated first-stage top-`depth`, exactly as at search time.
+            self.calibration = Some(cal.clone());
+            let mut xs = Vec::new();
+            for (q, relevant) in dev {
+                let (ranked, _) = self.first_stage(q)?;
+                let top: Vec<&String> = ranked.iter().take(depth).map(|(h, _)| h).collect();
+                for (h, r) in top.iter().zip(self.rerank(q, &top)?) {
+                    xs.push((r, if relevant.contains(*h) { 1.0 } else { 0.0 }));
+                }
+            }
+            let pos = xs.iter().filter(|(_, y)| *y > 0.5).count();
+            cal.samples.insert(Channel::Rerank, (xs.len(), pos));
+            cal.params.insert(Channel::Rerank, fit_platt(&xs));
+            self.calibration = Some(cal.clone());
+            if routed {
+                // Third pass: per dev query (margin, first stage right?, reranked right?).
+                let mut rows = Vec::new();
+                for (q, relevant) in dev {
+                    let (mut ranked, parts) = self.first_stage(q)?;
+                    let m = top_margin(&ranked);
+                    let first_ok = ranked.first().is_some_and(|(h, _)| relevant.contains(h));
+                    self.apply_rerank(q, &mut ranked, &parts, depth)?;
+                    let rerank_ok = ranked.first().is_some_and(|(h, _)| relevant.contains(h));
+                    rows.push((m, first_ok, rerank_ok));
+                }
+                cal.router_margin = fit_router(&rows);
+            }
+        }
         Ok(self.calibration.insert(cal))
+    }
+
+    fn rerank(&self, query: &str, hashes: &[&String]) -> Result<Vec<f32>> {
+        let r = self.reranker.as_ref().context("reranker not loaded")?;
+        let docs: Vec<&str> = hashes
+            .iter()
+            .map(|h| self.meta.get(*h).map_or("", |m| m.rerank_text.as_str()))
+            .collect();
+        r.rerank_logits(query, &docs)
     }
 
     fn channels(&self, query: &str) -> Result<Vec<(Channel, Vec<(String, f32)>)>> {
@@ -356,56 +422,14 @@ impl HybridIndex {
     }
 
     pub fn search(&self, query: &str, top_k: usize) -> Result<Vec<SearchResultHit>> {
-        let channels = self.channels(query)?;
-        let mut fused: HashMap<String, f32> = HashMap::new();
-
-        if self.mode == HybridMode::Rrf {
-            for (_, hits) in &channels {
-                for (rank, (h, _)) in hits.iter().enumerate() {
-                    *fused.entry(h.clone()).or_default() += 1.0 / (RRF_K + rank as f32 + 1.0);
-                }
-            }
-        } else {
-            let cal = self
-                .calibration
-                .as_ref()
-                .context("calibrated hybrid stage used before fit_calibration()")?;
-            let modality = parse_modality(query);
-            // noisy-OR: accumulate Π(1 - g·p) per doc, convert at the end.
-            let mut miss: HashMap<String, f32> = HashMap::new();
-            for (ch, hits) in &channels {
-                let (a, b) = cal.params[ch];
-                let g = ch.gate(modality);
-                for (h, s) in hits {
-                    let p = sigmoid(a * ch.feature(*s) + b);
-                    *miss.entry(h.clone()).or_insert(1.0) *= 1.0 - g * p;
-                }
-            }
-            let time = parse_time(query, self.today);
-            let places = query_place_candidates(query);
-            for (h, m) in miss {
-                let p = (1.0 - m).clamp(1e-6, 1.0 - 1e-6);
-                let mut logit = (p / (1.0 - p)).ln();
-                if let Some(meta) = self.meta.get(&h) {
-                    match self.mode {
-                        HybridMode::PriorsMtime => {
-                            logit += TIME_PRIOR_LOGIT * f32::from(time_agreement(&time, meta.mtime_date.as_deref()));
-                        }
-                        HybridMode::PriorsEvent => {
-                            logit += TIME_PRIOR_LOGIT * f32::from(time_agreement(&time, meta.event_date.as_deref()));
-                            if places.iter().any(|t| meta.places.contains(t)) {
-                                logit += GEO_PRIOR_LOGIT;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                fused.insert(h, logit);
+        let (mut ranked, parts) = self.first_stage(query)?;
+        if let HybridMode::Rerank { depth, routed } = self.mode {
+            let tau = self.calibration.as_ref().and_then(|c| c.router_margin);
+            let confident = routed && tau.is_some_and(|t| top_margin(&ranked) >= t);
+            if !confident {
+                self.apply_rerank(query, &mut ranked, &parts, depth)?;
             }
         }
-
-        let mut ranked: Vec<(String, f32)> = fused.into_iter().collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         Ok(ranked
             .into_iter()
             .take(top_k)
@@ -421,6 +445,150 @@ impl HybridIndex {
             })
             .collect())
     }
+
+    fn apply_rerank(
+        &self,
+        query: &str,
+        ranked: &mut [(String, f32)],
+        parts: &HashMap<String, Evidence>,
+        depth: usize,
+    ) -> Result<()> {
+        let cal = self.calibration.as_ref().context("S6 used before fit_calibration()")?;
+        let (a, b) = *cal.params.get(&Channel::Rerank).context("no reranker calibration")?;
+        let g = Channel::Rerank.gate(parse_modality(query));
+        let n = depth.min(ranked.len());
+        let top: Vec<String> = ranked[..n].iter().map(|(h, _)| h.clone()).collect();
+        let logits = self.rerank(query, &top.iter().collect::<Vec<_>>())?;
+        for ((h, score), r) in ranked[..n].iter_mut().zip(logits) {
+            // The cross-encoder read query + document jointly, so it replaces the dense
+            // bi-encoder; exact lexical (BM25) and photo evidence plus priors are kept.
+            let e = parts[h.as_str()];
+            let miss = e.bm25_miss * (1.0 - g * sigmoid(a * r + b)) * e.photo_miss;
+            *score = logit(1.0 - miss) + e.prior;
+        }
+        // Only the reranked head is permuted; the tail keeps its first-stage order below it.
+        ranked[..n].sort_by(|x, y| y.1.total_cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
+        Ok(())
+    }
+
+    /// `S4`/`S5` fused ranking, plus per-doc channel evidence (calibrated modes only) so `S6`
+    /// can swap the dense evidence for the cross-encoder's.
+    fn first_stage(&self, query: &str) -> Result<(Vec<(String, f32)>, HashMap<String, Evidence>)> {
+        let channels = self.channels(query)?;
+        let mut fused: HashMap<String, f32> = HashMap::new();
+        let mut parts: HashMap<String, Evidence> = HashMap::new();
+
+        if self.mode == HybridMode::Rrf {
+            for (_, hits) in &channels {
+                for (rank, (h, _)) in hits.iter().enumerate() {
+                    *fused.entry(h.clone()).or_default() += 1.0 / (RRF_K + rank as f32 + 1.0);
+                }
+            }
+        } else {
+            let cal = self
+                .calibration
+                .as_ref()
+                .context("calibrated hybrid stage used before fit_calibration()")?;
+            let modality = parse_modality(query);
+            // noisy-OR: accumulate Π(1 - g·p) per doc and channel group, convert at the end.
+            for (ch, hits) in &channels {
+                let (a, b) = cal.params[ch];
+                let g = ch.gate(modality);
+                for (h, s) in hits {
+                    let p = sigmoid(a * ch.feature(*s) + b);
+                    let e = parts.entry(h.clone()).or_insert(Evidence {
+                        bm25_miss: 1.0,
+                        dense_miss: 1.0,
+                        photo_miss: 1.0,
+                        prior: 0.0,
+                    });
+                    match ch {
+                        Channel::Bm25 => e.bm25_miss *= 1.0 - g * p,
+                        Channel::Dense => e.dense_miss *= 1.0 - g * p,
+                        _ => e.photo_miss *= 1.0 - g * p,
+                    }
+                }
+            }
+            let time = parse_time(query, self.today);
+            let places = query_place_candidates(query);
+            for (h, e) in &mut parts {
+                let prior = &mut e.prior;
+                if let Some(meta) = self.meta.get(h) {
+                    match self.mode {
+                        HybridMode::PriorsMtime => {
+                            *prior += TIME_PRIOR_LOGIT * f32::from(time_agreement(&time, meta.mtime_date.as_deref()));
+                        }
+                        HybridMode::PriorsEvent | HybridMode::Rerank { .. } => {
+                            *prior += TIME_PRIOR_LOGIT * f32::from(time_agreement(&time, meta.event_date.as_deref()));
+                            if places.iter().any(|t| meta.places.contains(t)) {
+                                *prior += GEO_PRIOR_LOGIT;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                fused.insert(h.clone(), logit(1.0 - e.bm25_miss * e.dense_miss * e.photo_miss) + e.prior);
+            }
+        }
+
+        let mut ranked: Vec<(String, f32)> = fused.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        Ok((ranked, parts))
+    }
+}
+
+/// Calibrated noisy-OR "miss" factors `Π(1 - g·p)` per channel plus the `S5` prior logit.
+#[derive(Clone, Copy)]
+struct Evidence {
+    bm25_miss: f32,
+    dense_miss: f32,
+    photo_miss: f32,
+    prior: f32,
+}
+
+fn top_margin(ranked: &[(String, f32)]) -> f32 {
+    match ranked {
+        [a, b, ..] => a.1 - b.1,
+        [_] => f32::INFINITY,
+        [] => 0.0,
+    }
+}
+
+/// Picks the smallest margin τ that maximises dev top-1 hits when queries with margin ≥ τ skip
+/// the reranker (`None` = always rerank). Rows: (margin, first stage right, reranked right).
+fn fit_router(rows: &[(f32, bool, bool)]) -> Option<f32> {
+    let hits = |tau: f32| rows.iter().filter(|(m, f, r)| if *m >= tau { *f } else { *r }).count();
+    let mut best = (hits(f32::INFINITY), None);
+    let mut cands: Vec<f32> = rows.iter().map(|r| r.0).filter(|m| m.is_finite()).collect();
+    cands.sort_by(|a, b| b.total_cmp(a)); // descending: ties keep the smaller τ (skips more)
+    for tau in cands {
+        if hits(tau) >= best.0 {
+            best = (hits(tau), Some(tau));
+        }
+    }
+    best.1
+}
+
+fn load_reranker(mode: HybridMode, workspace_root: &Path) -> Result<Option<TextEmbedder>> {
+    match mode {
+        HybridMode::Rerank { .. } => Ok(Some(TextEmbedder::load(
+            workspace_root,
+            EmbeddingModelKind::Qwen3Reranker06B,
+            None,
+        )?)),
+        _ => Ok(None),
+    }
+}
+
+fn rerank_text(header: &str, body: &str) -> String {
+    // Long tokens (base64, hashes) waste the cross-encoder's small token budget.
+    let words: Vec<&str> = body.split_whitespace().filter(|w| w.len() <= 64).take(RERANK_TEXT_WORDS).collect();
+    format!("{header}\n{}", words.join(" "))
+}
+
+fn logit(p: f32) -> f32 {
+    let p = p.clamp(1e-6, 1.0 - 1e-6);
+    (p / (1.0 - p)).ln()
 }
 
 fn today_ym() -> (i32, u32) {
@@ -518,6 +686,16 @@ mod tests {
         };
         assert_eq!(names(&built), names(&reopened));
         assert_eq!(names(&reopened)[0], "miete.txt");
+    }
+
+    #[test]
+    fn router_skips_reranker_only_where_first_stage_is_reliable() {
+        // Confident (large margin) queries are right without the reranker, uncertain ones need it.
+        let rows = [(9.0, true, false), (6.0, true, true), (1.0, false, true), (0.5, false, true)];
+        assert_eq!(fit_router(&rows), Some(6.0));
+        // Reranker never helps → skip it for every query with a finite margin.
+        assert_eq!(fit_router(&[(2.0, true, false), (1.0, true, false)]), Some(1.0));
+        assert_eq!(fit_router(&[]), None);
     }
 
     #[test]

@@ -83,7 +83,7 @@ eval-dense: build
 		--out-md eval/public/reports/dev_dense_ablation_table.md
 
 # FEL-201: S4 hybrid (B3 + Qwen3 + SigLIP 2) and S5 priors; calibration is fitted on `dev` only
-HYBRID_STAGES := s4-rrf s4-calibrated s5-mtime s5-priors
+HYBRID_STAGES := s4-rrf s4-calibrated s5-mtime s5-priors s6-rerank-k5 s6-rerank-k10 s6-rerank-k20 s6-routed-k5 s6-routed-k10
 eval-hybrid: build
 	@test -d eval/public/corpus || uv run --project eval --python 3.12 python eval/make_messy_corpus.py --target-files 3000
 	for s in $(HYBRID_STAGES); do \
