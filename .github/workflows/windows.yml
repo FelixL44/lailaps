@@ -23,6 +23,8 @@ env:
   # these Rust target features to GGML_AVX2/FMA/F16C/BMI2 and forces GGML_NATIVE=OFF.
   RUSTFLAGS: -C target-feature=+sse4.2,+avx,+avx2,+fma,+f16c,+bmi2
   LIBCLANG_PATH: C:\Program Files\LLVM\bin
+  # openssl-src (SQLCipher) needs a native Win32 perl; Git Bash's perl lacks modules its Configure uses.
+  OPENSSL_SRC_PERL: C:\Strawberry\perl\bin\perl.exe
 
 jobs:
   build:
@@ -48,15 +50,20 @@ jobs:
           rustc -Vv
           cmake --version
           "$LIBCLANG_PATH/clang.exe" --version
+          "$OPENSSL_SRC_PERL" --version
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
 
       - name: Build indexer-pur.exe (release)
         run: cargo build --release --locked -p indexer-cli --target "$TARGET"
 
       - name: ggml was built for AVX2, not for the runner CPU
         run: |
-          cache=$(ls target/$TARGET/release/build/llama-cpp-sys-2-*/out/build/CMakeCache.txt | head -1)
+          # Cargo's build dir is `pkg-hash` or, in newer versions, `pkg/hash`.
+          cache=$(find "target/$TARGET/release/build" -path '*llama-cpp-sys-2*/out/build/CMakeCache.txt' -print -quit)
+          test -n "$cache" || { echo "::error::llama.cpp CMakeCache.txt not found"; exit 1; }
           echo "$cache"
           grep -E '^GGML_(NATIVE|AVX|AVX2|AVX512|FMA|F16C|BMI2)(:|_)' "$cache" || true
           grep -q '^GGML_NATIVE:BOOL=OFF' "$cache"
@@ -71,4 +78,5 @@ jobs:
           ls target/$TARGET/release/*.dll 2>/dev/null || echo "(none)"
 
       - name: Tests (indexer-os, indexer-core, indexer-ipc)
+        if: ${{ !cancelled() }} # one 20-minute run should report check and test failures together
         run: cargo test --release --locked --target "$TARGET" -p indexer-os -p indexer-core -p indexer-ipc
