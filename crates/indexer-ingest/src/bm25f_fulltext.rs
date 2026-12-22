@@ -27,7 +27,7 @@ use indexer_search::priors::unix_secs_to_ymd;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tantivy::collector::TopDocs;
-use tantivy::query::QueryParser;
+use tantivy::query::{BooleanQuery, ConstScoreQuery, Occur, Query, QueryParser, RangeQuery};
 use tantivy::schema::{
     Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, STORED, STRING,
 };
@@ -513,6 +513,12 @@ impl B3FulltextIndex {
     }
 
     pub fn search(&self, raw_query: &str, top_k: usize) -> Result<Vec<SearchResultHit>> {
+        self.search_in(raw_query, top_k, &[])
+    }
+
+    /// `folders`: absolute folder paths (subfolders included) as a hard filter; empty = everywhere.
+    /// The filter scores 0, so BM25 scores (and with them the fusion calibration) stay unchanged.
+    pub fn search_in(&self, raw_query: &str, top_k: usize, folders: &[String]) -> Result<Vec<SearchResultHit>> {
         let sanitized = sanitize_query_for_bm25f(raw_query);
         if sanitized.is_empty() {
             return Ok(Vec::new());
@@ -537,7 +543,15 @@ impl B3FulltextIndex {
         parser.set_field_boost(self.f_header, 2.0);
         parser.set_field_boost(self.f_body, 1.0);
 
-        let (query, _errs) = parser.parse_query_lenient(&sanitized);
+        let (mut query, _errs) = parser.parse_query_lenient(&sanitized);
+        if !folders.is_empty() {
+            let in_scope: Vec<(Occur, Box<dyn Query>)> =
+                folders.iter().map(|f| (Occur::Should, folder_range(f))).collect();
+            query = Box::new(BooleanQuery::new(vec![
+                (Occur::Must, query),
+                (Occur::Must, Box::new(ConstScoreQuery::new(Box::new(BooleanQuery::new(in_scope)), 0.0))),
+            ]));
+        }
         let searcher = self.reader.searcher();
         let top_docs = searcher.search(&query, &TopDocs::with_limit(top_k))?;
 
@@ -574,6 +588,19 @@ impl B3FulltextIndex {
         }
         Ok(hits)
     }
+}
+
+/// All stored `abs_path`s below `folder`: the byte range `[folder/, folder0)` (`0` follows `/`,
+/// `]` follows `\\`), so `/Fotos` never matches `/Fotos2`.
+fn folder_range(folder: &str) -> Box<dyn Query> {
+    let sep = std::path::MAIN_SEPARATOR;
+    let lo = if folder.ends_with(sep) { folder.to_string() } else { format!("{folder}{sep}") };
+    let hi = format!("{}{}", &lo[..lo.len() - sep.len_utf8()], char::from(sep as u8 + 1));
+    Box::new(RangeQuery::new_str_bounds(
+        "abs_path".to_string(),
+        std::ops::Bound::Included(lo.as_str()),
+        std::ops::Bound::Excluded(hi.as_str()),
+    ))
 }
 
 /// Walks `canonical_root` (pruning + path secret guard) and runs the shared B3 extraction
@@ -987,6 +1014,33 @@ fn directory_size_bytes(root: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn b3_folder_scope_is_a_hard_filter_and_keeps_scores() {
+        let dir = tempfile::tempdir().unwrap();
+        for (folder, file) in [("Fotos", "a.txt"), ("Fotos/2019", "b.txt"), ("Fotos2", "c.txt"), ("Andere", "d.txt")] {
+            std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+            std::fs::write(dir.path().join(folder).join(file), "Hund im Schnee am Kreuzeck").unwrap();
+        }
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let idx = B3FulltextIndex::build_for_corpus(dir.path(), &repo_root, None).unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let fotos = root.join("Fotos").to_string_lossy().into_owned();
+
+        let all = idx.search("Hund Schnee", 10).unwrap();
+        assert_eq!(all.len(), 4);
+        let mut scoped: Vec<_> = idx.search_in("Hund Schnee", 10, &[fotos.clone()]).unwrap();
+        scoped.sort_by(|a, b| a.filename.cmp(&b.filename));
+        let names: Vec<_> = scoped.iter().map(|h| h.filename.as_str()).collect();
+        assert_eq!(names, ["a.txt", "b.txt"], "subfolders in, `Fotos2` and other folders out");
+        for h in &scoped {
+            let unscoped = all.iter().find(|x| x.abs_path == h.abs_path).unwrap();
+            assert_eq!(h.score, unscoped.score, "the filter must not change BM25 scores");
+        }
+        let with_sep = format!("{fotos}{}", std::path::MAIN_SEPARATOR);
+        assert_eq!(idx.search_in("Hund Schnee", 10, &[with_sep]).unwrap().len(), 2);
+        assert!(idx.search_in("Hund Schnee", 10, &[root.join("Leer").to_string_lossy().into_owned()]).unwrap().is_empty());
+    }
 
     #[test]
     fn b3_matches_german_umlaut_against_ascii_digraph_and_vice_versa() {

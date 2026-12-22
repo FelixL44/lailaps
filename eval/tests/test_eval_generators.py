@@ -123,3 +123,24 @@ def test_public_generator_and_personal_workflow(tmp_path: Path):
         assert len(first_q["qrels"]) == 2
     finally:
         personal_tools.ensure_gitignored = orig_check
+
+
+def test_scoped_queries_repeat_dev_with_the_primary_folder(tmp_path):
+    from make_messy_corpus import write_scoped_queries
+    from public_scenarios import build_all_120_scenarios
+
+    public = Path(__file__).resolve().parent.parent / "public"
+    scenarios = build_all_120_scenarios()
+    out = tmp_path / "scoped.jsonl"
+    assert write_scoped_queries(public / "queries.jsonl", scenarios, out) == 30
+
+    rel_of = {bp.doc_id: bp.rel_path for sc in scenarios for bp in [sc.primary_doc, *sc.secondary_docs]}
+    originals = {r["query_id"]: r for r in map(json.loads, (public / "queries.jsonl").open(encoding="utf-8"))}
+    for rec in map(json.loads, out.open(encoding="utf-8")):
+        orig = originals[rec["query_id"].replace("pub_sc_", "pub_", 1)]
+        assert rec["split"] == "dev" and rec["primary_slice"] == "scoped"
+        assert (rec["query"], rec["qrels"]) == (orig["query"], orig["qrels"]), "only the scope may differ"
+        primary = next(q["doc_id"] for q in rec["qrels"] if q["grade"] == 2)
+        assert rel_of[primary].startswith(rec["scope"][0] + "/")
+    # The committed file is exactly what the generator writes.
+    assert out.read_text(encoding="utf-8") == (public / "queries_scoped.jsonl").read_text(encoding="utf-8")

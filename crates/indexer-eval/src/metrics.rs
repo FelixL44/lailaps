@@ -233,6 +233,7 @@ mod tests {
             primary_slice: EvalSlice::CrossLingual,
             slices: vec![],
             source: "synthetic_public".into(),
+            scope: Vec::new(),
             qrels: vec![
                 QrelEntry {
                     content_blake3: "a".repeat(64),

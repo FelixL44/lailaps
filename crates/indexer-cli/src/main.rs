@@ -20,7 +20,7 @@ use indexer_eval::{
 };
 use indexer_ingest::{
     run_ingestion_pipeline, B3FulltextIndex, DenseStageConfig, DenseTextIndex, HybridIndex,
-    HybridMode, IngestionConfig,
+    HybridMode, IngestionConfig, SearchOpts,
 };
 use indexer_ipc::{send_request, serve_local_ipc, DaemonStatus, IpcRequest, IpcResponse};
 use indexer_os::{
@@ -465,15 +465,18 @@ async fn run_daemon(
                 IpcRequest::Search { query, limit, request_id, rerank, scope, disabled_priors } => {
                     let (reply, answer) = tokio::sync::oneshot::channel();
                     let job = daemon_search::SearchJob { query, limit, request_id, rerank, scope, disabled_priors, reply };
-                    if search_jobs.send(job).is_err() {
+                    if search_jobs.send(daemon_search::Job::Search(job)).is_err() {
                         return IpcResponse::Error { message: "search worker stopped".into() };
                     }
                     answer.await.unwrap_or_else(|_| IpcResponse::Error { message: "search worker stopped".into() })
                 }
-                // shortcut: folder listing is a stub until FEL-230 adds a folder table to the index.
-                IpcRequest::ListFolders { .. } => IpcResponse::Folders {
-                    folders: Vec::new(),
-                },
+                IpcRequest::ListFolders { prefix, limit } => {
+                    let (reply, answer) = tokio::sync::oneshot::channel();
+                    if search_jobs.send(daemon_search::Job::Folders { prefix, limit, reply }).is_err() {
+                        return IpcResponse::Error { message: "search worker stopped".into() };
+                    }
+                    answer.await.unwrap_or_else(|_| IpcResponse::Error { message: "search worker stopped".into() })
+                }
                 IpcRequest::Shutdown => IpcResponse::ShuttingDown,
             }
         }
@@ -699,6 +702,22 @@ fn run_eval_cmd(
 
     let queries = load_queries_jsonl(queries_path)?;
     let corpus = CorpusHashIndex::scan_root(corpus_dir)?;
+    let is_hybrid = matches!(
+        stage,
+        EvalStageArg::S4Rrf
+            | EvalStageArg::S4Calibrated
+            | EvalStageArg::S5Mtime
+            | EvalStageArg::S5Priors
+            | EvalStageArg::S6RerankK5
+            | EvalStageArg::S6RerankK10
+            | EvalStageArg::S6RerankK20
+            | EvalStageArg::S6RoutedK5
+            | EvalStageArg::S6RoutedK10
+            | EvalStageArg::S7Hybrid4b
+    );
+    if !is_hybrid && queries.iter().any(|q| !q.scope.is_empty()) {
+        bail!("Queries with a `scope` (FEL-230) are only supported by the hybrid stages s4–s7");
+    }
 
     let dataset_name = dataset_name_override.unwrap_or_else(|| {
         if queries_path.to_string_lossy().contains("personal") {
@@ -914,10 +933,11 @@ fn hybrid_stage(
             std::fs::write(p.with_extension("calibration.json"), serde_json::to_string_pretty(cal)?)?;
         }
     }
-    Ok(Box::new(HybridAdapter(idx)))
+    Ok(Box::new(HybridAdapter(idx, std::fs::canonicalize(corpus_dir)?)))
 }
 
-struct HybridAdapter(HybridIndex);
+/// The index plus the canonical corpus root that relative query scopes resolve against.
+struct HybridAdapter(HybridIndex, PathBuf);
 
 impl SearchSystem for HybridAdapter {
     fn stage_id(&self) -> &str {
@@ -925,10 +945,11 @@ impl SearchSystem for HybridAdapter {
     }
 
     fn search(&self, query: &EvalQuery, top_k: usize) -> Result<Vec<RankedFileHit>> {
-        let hits = self.0.search(&query.query, top_k)?;
+        let scope: Vec<PathBuf> = query.scope.iter().map(|s| self.1.join(s)).collect();
+        let hits = self.0.search_detailed(&query.query, top_k, SearchOpts::default(), &scope)?;
         Ok(hits
             .into_iter()
-            .map(|h| RankedFileHit::ContentBlake3(h.content_blake3))
+            .map(|h| RankedFileHit::ContentBlake3(h.hit.content_blake3))
             .collect())
     }
 

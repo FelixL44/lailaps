@@ -6,13 +6,13 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 use indexer_ingest::{DetailedHit, HybridIndex, SearchOpts};
-use indexer_ipc::{HitModality, HitReasonDto, IpcResponse, QueryPriorDto, ReasonKind, SearchHitDto, SearchStage};
+use indexer_ipc::{FolderDto, HitModality, HitReasonDto, IpcResponse, QueryPriorDto, ReasonKind, SearchHitDto, SearchStage};
 use indexer_search::priors::{QueryModality, Season, TimeHint};
 use tokio::sync::oneshot;
 
 /// Cross-encoder depth of the refined stage; same as `indexer-pur search --rerank auto`.
 const RERANK_DEPTH: usize = 5;
-/// Upper bound on `limit` from the socket; the UI asks for 14.
+/// Upper bound on `limit` from the socket; the UI asks for 14 hits and 20–50 folders.
 const MAX_LIMIT: usize = 100;
 
 pub struct SearchJob {
@@ -25,11 +25,18 @@ pub struct SearchJob {
     pub reply: oneshot::Sender<IpcResponse>,
 }
 
+/// Work for the thread that owns the index.
+pub enum Job {
+    Search(SearchJob),
+    /// IPC `list_folders` for the `/` picker.
+    Folders { prefix: String, limit: usize, reply: oneshot::Sender<IpcResponse> },
+}
+
 /// Starts the search thread. The index owns llama.cpp/ONNX sessions, so it stays on this one
 /// thread; jobs queue up, and a job overtaken by a newer `request_id` in the queue is skipped
 /// (the user has typed on). A running search is not interrupted.
-pub fn spawn_search_worker(index_dir: PathBuf, workspace_root: PathBuf) -> mpsc::Sender<SearchJob> {
-    let (tx, rx) = mpsc::channel::<SearchJob>();
+pub fn spawn_search_worker(index_dir: PathBuf, workspace_root: PathBuf) -> mpsc::Sender<Job> {
+    let (tx, rx) = mpsc::channel::<Job>();
     std::thread::spawn(move || {
         let t = Instant::now();
         let loaded = open_warm(&index_dir, &workspace_root);
@@ -40,8 +47,32 @@ pub fn spawn_search_worker(index_dir: PathBuf, workspace_root: PathBuf) -> mpsc:
         while let Ok(first) = rx.recv() {
             let mut batch = vec![first];
             batch.extend(rx.try_iter());
-            let newest = batch.iter().map(|j| j.request_id).max().unwrap_or(0);
+            let newest = batch
+                .iter()
+                .filter_map(|j| match j {
+                    Job::Search(s) => Some(s.request_id),
+                    Job::Folders { .. } => None,
+                })
+                .max()
+                .unwrap_or(0);
             for job in batch {
+                let job = match job {
+                    Job::Search(s) => s,
+                    Job::Folders { prefix, limit, reply } => {
+                        let resp = match &loaded {
+                            Ok((idx, _)) => IpcResponse::Folders {
+                                folders: idx
+                                    .list_folders(&prefix, limit.clamp(1, MAX_LIMIT))
+                                    .into_iter()
+                                    .map(|(path, file_count)| FolderDto { path, file_count })
+                                    .collect(),
+                            },
+                            Err(e) => error(&format!("Kein Suchindex verfügbar: {e:#}")),
+                        };
+                        let _ = reply.send(resp);
+                        continue;
+                    }
+                };
                 let resp = if is_superseded(job.request_id, newest) {
                     error("superseded by a newer search")
                 } else {
@@ -85,21 +116,12 @@ fn answer(idx: &HybridIndex, rerank_ok: bool, job: &SearchJob) -> IpcResponse {
     let off = |prefix: &str| job.disabled_priors.iter().any(|k| k.starts_with(prefix));
     let opts = SearchOpts { rerank: job.rerank && rerank_ok, modality_prior: !off("kind:"), time_prior: !off("time") };
     let limit = job.limit.clamp(1, MAX_LIMIT);
-    let scope: Vec<&Path> = job.scope.iter().map(Path::new).collect();
+    let scope: Vec<PathBuf> = job.scope.iter().map(PathBuf::from).collect();
     let t = Instant::now();
-    // shortcut: scope filters the fused candidate pool (≤ 3 × 50 docs), so a small folder can come up
-    // empty; FEL-230 moves the filter into BM25F/USearch.
-    let top_k = if scope.is_empty() { limit } else { usize::MAX };
-    let hits = match idx.search_detailed(&job.query, top_k, opts) {
-        Ok(h) => h,
+    let hits = match idx.search_detailed(&job.query, limit, opts, &scope) {
+        Ok(h) => h.into_iter().map(hit_dto).collect(),
         Err(e) => return error(&format!("Suche fehlgeschlagen: {e:#}")),
     };
-    let hits: Vec<SearchHitDto> = hits
-        .into_iter()
-        .filter(|d| scope.is_empty() || scope.iter().any(|s| d.hit.abs_path.starts_with(s)))
-        .take(limit)
-        .map(hit_dto)
-        .collect();
     let (modality, time) = idx.query_priors(&job.query);
     IpcResponse::SearchResults {
         request_id: job.request_id,

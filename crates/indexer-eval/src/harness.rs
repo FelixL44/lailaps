@@ -298,6 +298,7 @@ mod tests {
                 primary_slice: EvalSlice::OpaqueName,
                 slices: vec![],
                 source: "memory_diary".into(),
+                scope: Vec::new(),
                 qrels: vec![QrelEntry {
                     content_blake3: b3.clone(),
                     grade: 2,
@@ -312,6 +313,7 @@ mod tests {
                 primary_slice: EvalSlice::ExactNav,
                 slices: vec![],
                 source: "flashcard_5s".into(),
+                scope: Vec::new(),
                 qrels: vec![QrelEntry {
                     content_blake3: b3.clone(),
                     grade: 2,

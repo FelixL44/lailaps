@@ -22,7 +22,8 @@ impl EvalSplit {
     }
 }
 
-/// The 6 mandatory evaluation slices from PLAN.md §1.1.
+/// The 6 mandatory evaluation slices from PLAN.md §1.1, plus `scoped` (`/Ordner` hard filter,
+/// FEL-230; its queries live in a separate file so they never enter the dev calibration twice).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvalSlice {
@@ -32,16 +33,18 @@ pub enum EvalSlice {
     PhotosVisual,
     TemporalAndGeo,
     ExactNav,
+    Scoped,
 }
 
 impl EvalSlice {
-    pub const ALL: [EvalSlice; 6] = [
+    pub const ALL: [EvalSlice; 7] = [
         Self::CrossLingual,
         Self::OpaqueName,
         Self::ScansAndDocPhotos,
         Self::PhotosVisual,
         Self::TemporalAndGeo,
         Self::ExactNav,
+        Self::Scoped,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -52,6 +55,7 @@ impl EvalSlice {
             Self::PhotosVisual => "photos_visual",
             Self::TemporalAndGeo => "temporal_and_geo",
             Self::ExactNav => "exact_nav",
+            Self::Scoped => "scoped",
         }
     }
 }
@@ -82,6 +86,9 @@ pub struct EvalQuery {
     /// Collection method (`memory_diary`, `flashcard_5s`, `photo_nav`, `synthetic_public`).
     #[serde(default = "default_source")]
     pub source: String,
+    /// `/Ordner` scope: folder paths relative to the corpus root (subfolders included).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope: Vec<String>,
     pub qrels: Vec<QrelEntry>,
 }
 
@@ -117,6 +124,13 @@ impl EvalQuery {
         }
         if self.qrels.is_empty() {
             bail!("Query {} has no qrels", self.query_id);
+        }
+        // Relative and without `..`, so a scope can never point outside the evaluated corpus.
+        if self.scope.iter().any(|s| {
+            let p = Path::new(s);
+            p.is_absolute() || p.components().any(|c| !matches!(c, std::path::Component::Normal(_)))
+        }) {
+            bail!("Query {} has a scope that is not a plain relative folder path", self.query_id);
         }
 
         let mut seen_hashes = HashSet::new();

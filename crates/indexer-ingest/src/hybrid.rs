@@ -17,7 +17,7 @@
 //! - `S6-routed-kN`   `S6-rerank-kN` behind a confidence router: if the first-stage top-1 leads
 //!                    by ≥ τ logits, the reranker is skipped (τ fitted on `dev`)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{hash_map, BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 
 use crate::bm25f_fulltext::{extract_corpus_docs, B3FulltextIndex, ExtractedB3Doc, FileProcessOutcome};
-use crate::dense_text::{DenseStageConfig, DenseTextIndex};
+use crate::dense_text::{scope_keys, search_in_scope, DenseStageConfig, DenseTextIndex};
 
 const CHANNEL_DEPTH: usize = 50;
 const RRF_K: f32 = 60.0;
@@ -169,6 +169,15 @@ struct DocMeta {
     /// Identity header + body start for the `S6` cross-encoder (empty in pre-FEL-202 indexes).
     #[serde(default)]
     rerank_text: String,
+    /// Further paths with byte-identical content (a scope may contain only one of the copies).
+    #[serde(default)]
+    dup_paths: Vec<String>,
+}
+
+impl DocMeta {
+    fn paths(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.abs_path).chain(&self.dup_paths)
+    }
 }
 
 /// Per-query switches of the live daemon: the UI's instant/refined stages and its removable prior chips.
@@ -208,7 +217,9 @@ pub struct HybridIndex {
     reranker: Option<TextEmbedder>,
     photo_index: Index,
     photo_keys: Vec<String>,
+    photo_key_of: HashMap<String, u64>,
     meta: HashMap<String, DocMeta>,
+    folders: Folders,
     calibration: Option<Calibration>,
     /// (year, month) used to resolve relative phrases such as "letzten Sommer".
     today: (i32, u32),
@@ -231,12 +242,14 @@ impl HybridIndex {
         let t0 = Instant::now();
         let mut outcomes = Vec::new();
         let mut blocked = 0;
+        let mut canonical_roots = Vec::new();
         for root in roots {
             let canonical_root = std::fs::canonicalize(root)
                 .with_context(|| format!("Failed to canonicalize {}", root.display()))?;
             let (o, b) = extract_corpus_docs(&canonical_root, workspace_root)?;
             outcomes.extend(o);
             blocked += b;
+            canonical_roots.push(canonical_root);
         }
 
         let mut meta = HashMap::new();
@@ -246,19 +259,30 @@ impl HybridIndex {
             if d.was_visual_photo || d.was_dual_doc_photo {
                 photo_paths.push((d.content_blake3.clone(), d.abs_path.clone()));
             }
-            meta.entry(d.content_blake3.clone()).or_insert_with(|| DocMeta {
-                abs_path: d.abs_path.clone(),
-                filename: d.filename.clone(),
-                badge: d.badge.clone(),
-                event_date: d.event_date.clone(),
-                mtime_date: d.mtime_date.clone(),
-                places: ascii_fold_lowercase(&d.place_tokens)
-                    .split(|c: char| !c.is_alphanumeric())
-                    .filter(|t| t.len() >= 4)
-                    .map(str::to_string)
-                    .collect(),
-                rerank_text: rerank_text(d),
-            });
+            match meta.entry(d.content_blake3.clone()) {
+                hash_map::Entry::Occupied(mut e) => {
+                    let m: &mut DocMeta = e.get_mut();
+                    if !m.paths().any(|p| *p == d.abs_path) {
+                        m.dup_paths.push(d.abs_path.clone());
+                    }
+                }
+                hash_map::Entry::Vacant(e) => {
+                    e.insert(DocMeta {
+                        abs_path: d.abs_path.clone(),
+                        filename: d.filename.clone(),
+                        badge: d.badge.clone(),
+                        event_date: d.event_date.clone(),
+                        mtime_date: d.mtime_date.clone(),
+                        places: ascii_fold_lowercase(&d.place_tokens)
+                            .split(|c: char| !c.is_alphanumeric())
+                            .filter(|t| t.len() >= 4)
+                            .map(str::to_string)
+                            .collect(),
+                        rerank_text: rerank_text(d),
+                        dup_paths: Vec::new(),
+                    });
+                }
+            }
         }
         let indexed_files = meta.len();
 
@@ -320,6 +344,7 @@ impl HybridIndex {
             photo_index.save(&dir.join("photos.usearch").to_string_lossy())?;
             let state = (mode, &photo_keys, &meta, &metrics);
             std::fs::write(dir.join("hybrid.json"), serde_json::to_vec(&state)?)?;
+            std::fs::write(dir.join(ROOTS_FILE), serde_json::to_vec(&canonical_roots)?)?;
         }
 
         Ok(Self {
@@ -329,7 +354,9 @@ impl HybridIndex {
             siglip,
             reranker: load_reranker(mode, workspace_root)?,
             photo_index,
+            photo_key_of: key_map(&photo_keys),
             photo_keys,
+            folders: Folders::build(&meta, &canonical_roots),
             meta,
             calibration: None,
             today: today_ym(),
@@ -356,6 +383,12 @@ impl HybridIndex {
         if !photo_keys.is_empty() {
             photo_index.view(&dir.join("photos.usearch").to_string_lossy())?;
         }
+        // Indexes built before FEL-230 have no roots file; the folder table then starts at the
+        // deepest folder all files share.
+        let roots: Vec<PathBuf> = match std::fs::read(dir.join(ROOTS_FILE)) {
+            Ok(b) => serde_json::from_slice(&b)?,
+            Err(_) => Vec::new(),
+        };
         Ok(Self {
             mode,
             b3,
@@ -363,7 +396,9 @@ impl HybridIndex {
             siglip,
             reranker: load_reranker(mode, workspace_root)?,
             photo_index,
+            photo_key_of: key_map(&photo_keys),
             photo_keys,
+            folders: Folders::build(&meta, &roots),
             meta,
             calibration: mode.needs_calibration().then(Calibration::public_default),
             today: today_ym(),
@@ -404,7 +439,7 @@ impl HybridIndex {
         };
         let mut data: HashMap<Channel, Vec<(f32, f32)>> = HashMap::new();
         for (q, relevant) in dev {
-            for (ch, hits) in self.channels(q)? {
+            for (ch, hits) in self.channels(q, None)? {
                 for (hash, score) in hits {
                     let y = if relevant.contains(&hash) { 1.0 } else { 0.0 };
                     data.entry(ch).or_default().push((ch.feature(score), y));
@@ -422,7 +457,7 @@ impl HybridIndex {
             self.calibration = Some(cal.clone());
             let mut xs = Vec::new();
             for (q, relevant) in dev {
-                let (ranked, _) = self.first_stage(q, SearchOpts::default())?;
+                let (ranked, _) = self.first_stage(q, SearchOpts::default(), None)?;
                 let top: Vec<&String> = ranked.iter().take(depth).map(|(h, _)| h).collect();
                 for (h, r) in top.iter().zip(self.rerank(q, &top)?) {
                     xs.push((r, if relevant.contains(*h) { 1.0 } else { 0.0 }));
@@ -436,7 +471,7 @@ impl HybridIndex {
                 // Third pass: per dev query (margin, first stage right?, reranked right?).
                 let mut rows = Vec::new();
                 for (q, relevant) in dev {
-                    let (mut ranked, parts) = self.first_stage(q, SearchOpts::default())?;
+                    let (mut ranked, parts) = self.first_stage(q, SearchOpts::default(), None)?;
                     let m = top_margin(&ranked);
                     let first_ok = ranked.first().is_some_and(|(h, _)| relevant.contains(h));
                     self.apply_rerank(q, &mut ranked, &parts, depth, SearchOpts::default())?;
@@ -458,20 +493,39 @@ impl HybridIndex {
         r.rerank_logits(query, &docs)
     }
 
-    fn channels(&self, query: &str) -> Result<Vec<(Channel, Vec<(String, f32)>)>> {
+    /// The three first-stage channels; with a `scope`, each one filters while it searches (no
+    /// over-fetch + post-filter), so a small folder still fills its `CHANNEL_DEPTH`.
+    fn channels(&self, query: &str, scope: Option<&Scope>) -> Result<Vec<(Channel, Vec<(String, f32)>)>> {
         let to_pairs =
             |hits: Vec<SearchResultHit>| hits.into_iter().map(|h| (h.content_blake3, h.score)).collect();
-        let bm25 = to_pairs(self.b3.search(query, CHANNEL_DEPTH)?);
-        let dense = to_pairs(self.dense.search(query, CHANNEL_DEPTH)?);
+        let allowed = scope.map(|s| &s.allowed);
+        let bm25 = to_pairs(self.b3.search_in(query, CHANNEL_DEPTH, scope.map_or(&[], |s| &s.folders[..]))?);
+        let dense = to_pairs(self.dense.search_in(query, CHANNEL_DEPTH, allowed)?);
         let mut photo = Vec::new();
-        if !self.photo_keys.is_empty() {
+        let small = allowed
+            .and_then(|a| scope_keys(a.iter().filter_map(|h| self.photo_key_of.get(h)).map(|&k| k..k + 1)));
+        if !self.photo_keys.is_empty() && !small.as_ref().is_some_and(Vec::is_empty) {
             let q = self.siglip.embed_text(query)?;
-            let m = self.photo_index.search(&q, CHANNEL_DEPTH.min(self.photo_keys.len()))?;
-            for (k, d) in m.keys.iter().zip(&m.distances) {
-                photo.push((self.photo_keys[*k as usize].clone(), 1.0 - d));
-            }
+            let k = CHANNEL_DEPTH.min(self.photo_keys.len());
+            let sims = match allowed {
+                None => {
+                    let m = self.photo_index.search(&q, k)?;
+                    m.keys.into_iter().zip(m.distances).map(|(key, d)| (key, 1.0 - d)).collect()
+                }
+                Some(a) => search_in_scope(&self.photo_index, &q, k, small.as_deref(), |key| {
+                    a.contains(&self.photo_keys[key as usize])
+                })?,
+            };
+            photo = sims.into_iter().map(|(key, s)| (self.photo_keys[key as usize].clone(), s)).collect();
         }
         Ok(vec![(Channel::Bm25, bm25), (Channel::Dense, dense), (Channel::Photo, photo)])
+    }
+
+    /// Indexed folders whose last path segments match `prefix` (`Fotos/20` → `…/Fotos/2019`;
+    /// case and accents ignored), with their file count including subfolders. An empty prefix
+    /// lists the shallowest folders (the index roots first).
+    pub fn list_folders(&self, prefix: &str, limit: usize) -> Vec<(String, u64)> {
+        self.folders.list(prefix, limit)
     }
 
     /// The modality and time hint the query parser reads from `query` (shown as prior chips).
@@ -488,11 +542,20 @@ impl HybridIndex {
     }
 
     pub fn search(&self, query: &str, top_k: usize) -> Result<Vec<SearchResultHit>> {
-        Ok(self.search_detailed(query, top_k, SearchOpts::default())?.into_iter().map(|d| d.hit).collect())
+        Ok(self.search_detailed(query, top_k, SearchOpts::default(), &[])?.into_iter().map(|d| d.hit).collect())
     }
 
-    pub fn search_detailed(&self, query: &str, top_k: usize, opts: SearchOpts) -> Result<Vec<DetailedHit>> {
-        let (mut ranked, parts) = self.first_stage(query, opts)?;
+    /// `scope`: absolute folder paths, subfolders included. A hard filter: no hit lies outside
+    /// it (unlike the soft time/type priors). Empty = search everywhere.
+    pub fn search_detailed(
+        &self,
+        query: &str,
+        top_k: usize,
+        opts: SearchOpts,
+        scope: &[PathBuf],
+    ) -> Result<Vec<DetailedHit>> {
+        let scope = (!scope.is_empty()).then(|| self.folders.resolve(scope));
+        let (mut ranked, parts) = self.first_stage(query, opts, scope.as_ref())?;
         if let (true, HybridMode::Rerank { depth, routed }) = (opts.rerank, self.mode) {
             let tau = self.calibration.as_ref().and_then(|c| c.router_margin);
             let margin = top_margin(&ranked);
@@ -520,6 +583,8 @@ impl HybridIndex {
             .take(top_k)
             .filter_map(|(h, score)| {
                 let m = self.meta.get(&h)?;
+                // Of identical copies, show one inside the scope.
+                let path = m.paths().find(|p| scope.as_ref().is_none_or(|s| s.contains_path(p)))?;
                 Some(DetailedHit {
                     date: m.event_date.clone().or_else(|| m.mtime_date.clone()),
                     keyword: parts.get(&h).is_some_and(|e| e.bm25_hit),
@@ -528,7 +593,7 @@ impl HybridIndex {
                     time_match: time_agreement(&time, m.event_date.as_deref()) > 0,
                     place: places.iter().find(|t| m.places.contains(*t)).cloned(),
                     hit: SearchResultHit {
-                        abs_path: m.abs_path.clone().into(),
+                        abs_path: path.into(),
                         content_blake3: h,
                         filename: m.filename.clone(),
                         score,
@@ -567,8 +632,13 @@ impl HybridIndex {
 
     /// `S4`/`S5` fused ranking, plus per-doc channel evidence (calibrated modes only) so `S6`
     /// can swap the dense evidence for the cross-encoder's.
-    fn first_stage(&self, query: &str, opts: SearchOpts) -> Result<(Vec<(String, f32)>, HashMap<String, Evidence>)> {
-        let channels = self.channels(query)?;
+    fn first_stage(
+        &self,
+        query: &str,
+        opts: SearchOpts,
+        scope: Option<&Scope>,
+    ) -> Result<(Vec<(String, f32)>, HashMap<String, Evidence>)> {
+        let channels = self.channels(query, scope)?;
         let mut fused: HashMap<String, f32> = HashMap::new();
         let mut parts: HashMap<String, Evidence> = HashMap::new();
 
@@ -633,6 +703,134 @@ impl HybridIndex {
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         Ok((ranked, parts))
     }
+}
+
+const ROOTS_FILE: &str = "roots.json";
+
+fn key_map(keys: &[String]) -> HashMap<String, u64> {
+    keys.iter().enumerate().map(|(i, h)| (h.clone(), i as u64)).collect()
+}
+
+/// A resolved `/` scope: the folders (for the BM25 path filter) and the content hashes below them
+/// (for the vector filters).
+struct Scope {
+    folders: Vec<String>,
+    allowed: HashSet<String>,
+}
+
+impl Scope {
+    fn contains_path(&self, p: &str) -> bool {
+        self.folders.iter().any(|f| Path::new(p).starts_with(f))
+    }
+}
+
+struct FolderEntry {
+    /// Content hashes of the files directly in this folder.
+    files: Vec<String>,
+    /// File count including subfolders.
+    total: u64,
+    /// ASCII-folded lower-case path segments (same folding as the index).
+    folded: Vec<String>,
+}
+
+/// Every folder that holds indexed files, plus its ancestors up to the index roots. Sorted, so a
+/// folder and all its subfolders are one contiguous range.
+struct Folders(BTreeMap<String, FolderEntry>);
+
+impl Folders {
+    fn build(meta: &HashMap<String, DocMeta>, roots: &[PathBuf]) -> Self {
+        let fallback;
+        let roots = if roots.is_empty() {
+            fallback = common_ancestor(meta.values().flat_map(DocMeta::paths).filter_map(|p| Path::new(p).parent()));
+            fallback.as_slice()
+        } else {
+            roots
+        };
+        let mut map: BTreeMap<String, FolderEntry> = BTreeMap::new();
+        for (hash, m) in meta {
+            for p in m.paths() {
+                let Some(dir) = Path::new(p).parent() else { continue };
+                for (i, anc) in dir.ancestors().enumerate() {
+                    if i > 0 && !roots.iter().any(|r| anc.starts_with(r)) {
+                        break;
+                    }
+                    let e = map.entry(anc.to_string_lossy().into_owned()).or_insert_with(|| FolderEntry {
+                        files: Vec::new(),
+                        total: 0,
+                        folded: anc
+                            .components()
+                            .filter_map(|c| match c {
+                                std::path::Component::Normal(s) => Some(ascii_fold_lowercase(&s.to_string_lossy())),
+                                _ => None,
+                            })
+                            .collect(),
+                    });
+                    e.total += 1;
+                    if i == 0 {
+                        e.files.push(hash.clone());
+                    }
+                }
+            }
+        }
+        Self(map)
+    }
+
+    /// Normalises each scope path (trailing separators, `.`) and collects the hashes below it.
+    /// A path that is not an indexed folder matches nothing.
+    fn resolve(&self, scope: &[PathBuf]) -> Scope {
+        let mut out = Scope { folders: Vec::new(), allowed: HashSet::new() };
+        for s in scope {
+            let norm: PathBuf = s.components().collect();
+            let key = norm.to_string_lossy().into_owned();
+            for (_, e) in self
+                .0
+                .range(key.clone()..)
+                .take_while(|(k, _)| k.starts_with(&key))
+                .filter(|(k, _)| Path::new(k).starts_with(&norm))
+            {
+                out.allowed.extend(e.files.iter().cloned());
+            }
+            out.folders.push(key);
+        }
+        out
+    }
+
+    fn list(&self, prefix: &str, limit: usize) -> Vec<(String, u64)> {
+        let folded = ascii_fold_lowercase(prefix);
+        let parts: Vec<&str> = folded.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+        let mut hits: Vec<(&String, &FolderEntry)> = self
+            .0
+            .iter()
+            .filter(|(_, e)| {
+                let n = parts.len();
+                n > 0
+                    && e.folded.len() >= n
+                    && e.folded[e.folded.len() - n..].iter().zip(&parts).enumerate().all(|(i, (seg, p))| {
+                        if i == n - 1 { seg.starts_with(p) } else { seg == p }
+                    })
+            })
+            .collect();
+        if parts.is_empty() {
+            hits = self.0.iter().collect();
+            hits.sort_by_key(|(k, e)| (e.folded.len(), std::cmp::Reverse(e.total), *k));
+        } else {
+            hits.sort_by_key(|(k, e)| (std::cmp::Reverse(e.total), *k));
+        }
+        hits.into_iter().take(limit).map(|(k, e)| (k.clone(), e.total)).collect()
+    }
+}
+
+/// Deepest folder shared by all `dirs` (`None` without any).
+fn common_ancestor<'a>(mut dirs: impl Iterator<Item = &'a Path>) -> Option<PathBuf> {
+    let mut acc = dirs.next()?.to_path_buf();
+    for d in dirs {
+        while !d.starts_with(&acc) {
+            if !acc.pop() {
+                break;
+            }
+        }
+    }
+    Some(acc)
 }
 
 /// Calibrated noisy-OR "miss" factors `Π(1 - g·p)` per channel plus the `S5` prior logit.
@@ -795,7 +993,7 @@ mod tests {
         assert_eq!(names(&reopened)[0], "miete.txt");
 
         let fast = reopened
-            .search_detailed("Mietvertrag Lissabon", 1, SearchOpts { rerank: false, ..SearchOpts::default() })
+            .search_detailed("Mietvertrag Lissabon", 1, SearchOpts { rerank: false, ..SearchOpts::default() }, &[])
             .unwrap();
         assert_eq!(fast[0].hit.filename, "miete.txt");
         assert!(fast[0].keyword, "BM25 matched 'Mietvertrag' literally, so the hit must say so");
@@ -809,6 +1007,99 @@ mod tests {
         // Reranker never helps → skip it for every query with a finite margin.
         assert_eq!(fit_router(&[(2.0, true, false), (1.0, true, false)]), Some(1.0));
         assert_eq!(fit_router(&[]), None);
+    }
+
+    fn meta_at(path: &str, dups: &[&str]) -> DocMeta {
+        DocMeta {
+            abs_path: path.into(),
+            filename: Path::new(path).file_name().unwrap().to_string_lossy().into(),
+            badge: String::new(),
+            event_date: None,
+            mtime_date: None,
+            places: HashSet::new(),
+            rerank_text: String::new(),
+            dup_paths: dups.iter().map(|d| d.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn folder_table_resolves_scopes_and_lists_by_trailing_segments() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let p = |s: &str| format!("{sep}r{sep}{}", s.replace('/', &sep.to_string()));
+        let meta = HashMap::from([
+            ("h1".to_string(), meta_at(&p("Fotos/2019/a.jpg"), &[])),
+            ("h2".to_string(), meta_at(&p("Fotos/b.jpg"), &[])),
+            ("h3".to_string(), meta_at(&p("Fotos2/c.jpg"), &[])),
+            ("h4".to_string(), meta_at(&p("Backup/d.jpg"), &[&p("Urlaub/Fotos/d.jpg")])),
+            ("h5".to_string(), meta_at(&p("Dokumente/Zeugnisse/e.pdf"), &[])),
+        ]);
+        let f = Folders::build(&meta, &[PathBuf::from(p(""))]);
+
+        let sc = f.resolve(&[PathBuf::from(p("Fotos")), PathBuf::from(format!("{}{sep}", p("Urlaub/Fotos")))]);
+        let mut allowed: Vec<_> = sc.allowed.iter().cloned().collect();
+        allowed.sort();
+        assert_eq!(allowed, ["h1", "h2", "h4"], "subfolders in, `Fotos2` out, copy in scope counts");
+        assert!(sc.contains_path(&p("Urlaub/Fotos/d.jpg")) && !sc.contains_path(&p("Backup/d.jpg")));
+        assert!(f.resolve(&[PathBuf::from(p("Gibtsnicht"))]).allowed.is_empty());
+
+        // Same-named folders are all offered (the UI unions them); `Fotos/20` → `…/Fotos/2019`.
+        let names = |prefix: &str| f.list(prefix, 10);
+        assert_eq!(names("fotos"), [(p("Fotos"), 2), (p("Fotos2"), 1), (p("Urlaub/Fotos"), 1)]);
+        assert_eq!(names("Fotos/20"), [(p("Fotos/2019"), 1)]);
+        assert_eq!(names("zeugnisse"), [(p("Dokumente/Zeugnisse"), 1)]);
+        assert_eq!(names("dokumente"), [(p("Dokumente"), 1)], "folders with only subfolders are listed");
+        assert_eq!(names("")[0], (format!("{sep}r"), 6), "empty prefix starts with the root (6 paths incl. the copy)");
+        assert_eq!(names("r/Fotos"), [(p("Fotos"), 2), (p("Fotos2"), 1)], "last segment is a prefix");
+    }
+
+    #[test]
+    fn common_ancestor_is_the_deepest_shared_folder() {
+        let dirs = [Path::new("/a/b/c"), Path::new("/a/b/d/e"), Path::new("/a/b")];
+        assert_eq!(common_ancestor(dirs.into_iter()), Some(PathBuf::from("/a/b")));
+        assert_eq!(common_ancestor(std::iter::empty()), None);
+    }
+
+    /// The overfetch bug FEL-230 fixes: a 3-file folder must still get vector hits although 60
+    /// stronger matches outside it fill every channel's top 50 (skipped if `setup` has not run).
+    #[test]
+    fn small_scope_gets_vector_hits_and_never_leaks() {
+        let ws = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if !ws.join("models/qwen3-embedding/Qwen3-Embedding-0.6B-Q8_0.gguf").is_file() {
+            eprintln!("skipping: models not downloaded");
+            return;
+        }
+        let corpus = tempfile::tempdir().unwrap();
+        let (klein, gross) = (corpus.path().join("Klein"), corpus.path().join("Gross"));
+        std::fs::create_dir_all(&klein).unwrap();
+        std::fs::create_dir_all(&gross).unwrap();
+        for i in 0..60 {
+            std::fs::write(gross.join(format!("apfelkuchen_{i}.txt")), format!("Apfelkuchen Rezept Nummer {i}: Äpfel, Zimt, Streusel, backen bei 180 Grad")).unwrap();
+        }
+        std::fs::write(klein.join("oma.txt"), "Omas Kuchen mit Obst aus dem Garten, im Ofen gebacken").unwrap();
+        std::fs::write(klein.join("steuer.txt"), "Einkommensteuerbescheid 2023 Finanzamt").unwrap();
+        // Byte-identical copy in both folders: the hit must show the copy inside the scope.
+        std::fs::write(klein.join("kopie.txt"), "Apfelkuchen Rezept Nummer 7: Äpfel, Zimt, Streusel, backen bei 180 Grad").unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let mut idx =
+            HybridIndex::build_for_roots(&[corpus.path().to_path_buf()], &ws, HybridMode::PriorsEvent, Some(store.path()))
+                .unwrap();
+        idx.calibration = Some(Calibration::public_default());
+        let klein = std::fs::canonicalize(&klein).unwrap();
+        let opts = SearchOpts { rerank: false, ..SearchOpts::default() };
+
+        let hits = idx.search_detailed("Apfelkuchen backen", 10, opts, std::slice::from_ref(&klein)).unwrap();
+        assert!(!hits.is_empty());
+        assert!(hits.iter().all(|h| h.hit.abs_path.starts_with(&klein)), "a scoped hit left the scope");
+        let oma = hits.iter().find(|h| h.hit.filename == "oma.txt").expect("small folder lost its semantic match");
+        assert!(oma.semantic && !oma.keyword, "found through the vector channel, not BM25");
+        assert!(hits.iter().any(|h| h.hit.abs_path == klein.join("kopie.txt")));
+
+        let unscoped = idx.search_detailed("Apfelkuchen backen", 50, opts, &[]).unwrap();
+        assert!(!unscoped.iter().take(10).any(|h| h.hit.filename == "oma.txt"), "test premise: oma.txt only wins inside the scope");
+
+        let reopened = HybridIndex::open(store.path(), &ws).unwrap();
+        let listed = reopened.list_folders("kle", 5);
+        assert_eq!(listed, [(klein.to_string_lossy().into_owned(), 3)]);
     }
 
     #[test]

@@ -1,0 +1,178 @@
+{
+  "stage_id": "S6-routed-k5",
+  "dataset_name": "public",
+  "split_evaluated": "dev",
+  "timestamp_unix": 1797943548,
+  "overall": {
+    "query_count": 30,
+    "recall_at_1": 0.9,
+    "recall_at_5": 0.9666666666666667,
+    "recall_at_20": 1.0,
+    "lenient_recall_at_5": 0.9666666666666667,
+    "mrr_at_10": 0.9319444444444444,
+    "ndcg_at_5": 0.9396910810932572,
+    "ndcg_at_10": 0.950206576986115
+  },
+  "by_primary_slice": {
+    "cross_lingual": {
+      "query_count": 0,
+      "recall_at_1": 0.0,
+      "recall_at_5": 0.0,
+      "recall_at_20": 0.0,
+      "lenient_recall_at_5": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_5": 0.0,
+      "ndcg_at_10": 0.0
+    },
+    "exact_nav": {
+      "query_count": 0,
+      "recall_at_1": 0.0,
+      "recall_at_5": 0.0,
+      "recall_at_20": 0.0,
+      "lenient_recall_at_5": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_5": 0.0,
+      "ndcg_at_10": 0.0
+    },
+    "opaque_name": {
+      "query_count": 0,
+      "recall_at_1": 0.0,
+      "recall_at_5": 0.0,
+      "recall_at_20": 0.0,
+      "lenient_recall_at_5": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_5": 0.0,
+      "ndcg_at_10": 0.0
+    },
+    "photos_visual": {
+      "query_count": 0,
+      "recall_at_1": 0.0,
+      "recall_at_5": 0.0,
+      "recall_at_20": 0.0,
+      "lenient_recall_at_5": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_5": 0.0,
+      "ndcg_at_10": 0.0
+    },
+    "scans_and_doc_photos": {
+      "query_count": 0,
+      "recall_at_1": 0.0,
+      "recall_at_5": 0.0,
+      "recall_at_20": 0.0,
+      "lenient_recall_at_5": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_5": 0.0,
+      "ndcg_at_10": 0.0
+    },
+    "scoped": {
+      "query_count": 30,
+      "recall_at_1": 0.9,
+      "recall_at_5": 0.9666666666666667,
+      "recall_at_20": 1.0,
+      "lenient_recall_at_5": 0.9666666666666667,
+      "mrr_at_10": 0.9319444444444444,
+      "ndcg_at_5": 0.9396910810932572,
+      "ndcg_at_10": 0.950206576986115
+    },
+    "temporal_and_geo": {
+      "query_count": 0,
+      "recall_at_1": 0.0,
+      "recall_at_5": 0.0,
+      "recall_at_20": 0.0,
+      "lenient_recall_at_5": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_5": 0.0,
+      "ndcg_at_10": 0.0
+    }
+  },
+  "by_multi_slice": {
+    "cross_lingual": {
+      "query_count": 5,
+      "recall_at_1": 0.8,
+      "recall_at_5": 1.0,
+      "recall_at_20": 1.0,
+      "lenient_recall_at_5": 1.0,
+      "mrr_at_10": 0.8666666666666666,
+      "ndcg_at_5": 0.9063461255990612,
+      "ndcg_at_10": 0.9063461255990612
+    },
+    "exact_nav": {
+      "query_count": 5,
+      "recall_at_1": 1.0,
+      "recall_at_5": 1.0,
+      "recall_at_20": 1.0,
+      "lenient_recall_at_5": 1.0,
+      "mrr_at_10": 1.0,
+      "ndcg_at_5": 1.0,
+      "ndcg_at_10": 1.0
+    },
+    "opaque_name": {
+      "query_count": 18,
+      "recall_at_1": 0.8888888888888888,
+      "recall_at_5": 0.9444444444444444,
+      "recall_at_20": 1.0,
+      "lenient_recall_at_5": 0.9444444444444444,
+      "mrr_at_10": 0.9236111111111112,
+      "ndcg_at_5": 0.9255001002668009,
+      "ndcg_at_10": 0.9430259267548967
+    },
+    "photos_visual": {
+      "query_count": 8,
+      "recall_at_1": 0.875,
+      "recall_at_5": 1.0,
+      "recall_at_20": 1.0,
+      "lenient_recall_at_5": 1.0,
+      "mrr_at_10": 0.9375,
+      "ndcg_at_5": 0.9573752256003016,
+      "ndcg_at_10": 0.9573752256003016
+    },
+    "scans_and_doc_photos": {
+      "query_count": 5,
+      "recall_at_1": 0.8,
+      "recall_at_5": 0.8,
+      "recall_at_20": 1.0,
+      "lenient_recall_at_5": 0.8,
+      "mrr_at_10": 0.825,
+      "ndcg_at_5": 0.8,
+      "ndcg_at_10": 0.8630929753571458
+    },
+    "scoped": {
+      "query_count": 30,
+      "recall_at_1": 0.9,
+      "recall_at_5": 0.9666666666666667,
+      "recall_at_20": 1.0,
+      "lenient_recall_at_5": 0.9666666666666667,
+      "mrr_at_10": 0.9319444444444444,
+      "ndcg_at_5": 0.9396910810932572,
+      "ndcg_at_10": 0.950206576986115
+    },
+    "temporal_and_geo": {
+      "query_count": 5,
+      "recall_at_1": 1.0,
+      "recall_at_5": 1.0,
+      "recall_at_20": 1.0,
+      "lenient_recall_at_5": 1.0,
+      "mrr_at_10": 1.0,
+      "ndcg_at_5": 1.0,
+      "ndcg_at_10": 1.0
+    }
+  },
+  "latency": {
+    "query_count": 30,
+    "cold_wake_ms": 34.257208,
+    "warm_p50_ms": 52.722625,
+    "warm_p95_ms": 84.30995800000001,
+    "warm_p99_ms": 92.43770799999999,
+    "warm_mean_ms": 51.36759762068966
+  },
+  "system_cost": {
+    "phys_footprint_mib": 1655.3632431030273,
+    "resident_mib": 1983.96875,
+    "peak_index_ram_mib": 1235.440658569336,
+    "index_disk_mib": 7.092714309692383,
+    "kb_per_file": 2.4209798177083335,
+    "corpus_files": 3000,
+    "docs_per_min": 978.5156036886261,
+    "photos_per_min": 878.8901110255222
+  }
+}

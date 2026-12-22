@@ -16,7 +16,7 @@ import random
 import shutil
 import time
 from collections import Counter
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import blake3
 
@@ -278,6 +278,8 @@ def generate_public_benchmark(out_dir: Path, target_files: int = 3000) -> dict:
             split_counts[sc.split] += 1
             slice_counts[sc.primary_slice] += 1
 
+    write_scoped_queries(queries_path, scenarios, out_dir / "queries_scoped.jsonl")
+
     elapsed = round(time.time() - t0, 2)
     summary = {
         "generator_seed": MASTER_SEED,
@@ -297,6 +299,35 @@ def generate_public_benchmark(out_dir: Path, target_files: int = 3000) -> dict:
     return summary
 
 
+def write_scoped_queries(queries_path: Path, scenarios: list, out_path: Path) -> int:
+    """`scoped` slice (FEL-230): every `dev` query again, restricted to the folder of its primary
+    target (subfolders included). Same texts and qrels as the originals, so the hybrid dev
+    calibration fitted on this file is the same as on `queries.jsonl`; the only variable is the
+    scope. A separate file, so the originals never enter the calibration twice."""
+    folder_of = {}
+    for sc in scenarios:
+        for bp in [sc.primary_doc, *sc.secondary_docs]:
+            folder_of[bp.doc_id] = PurePosixPath(bp.rel_path).parent
+    n = 0
+    with open(queries_path, encoding="utf-8") as qf, open(out_path, "w", encoding="utf-8") as out:
+        for line in qf:
+            rec = json.loads(line)
+            if rec["split"] != "dev":
+                continue
+            primary = next(q["doc_id"] for q in rec["qrels"] if q["grade"] == 2)
+            scope = folder_of[primary]
+            if str(scope) == ".":
+                raise RuntimeError(f"{rec['query_id']}: primary target sits in the corpus root, no folder to scope to")
+            orig = rec["primary_slice"]
+            rec["query_id"] = rec["query_id"].replace("pub_", "pub_sc_", 1)
+            rec["primary_slice"] = "scoped"
+            rec["slices"] = [orig, *[s for s in rec["slices"] if s != orig]]
+            rec["scope"] = [str(scope)]
+            out.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            n += 1
+    return n
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Generate reproducible synthetic messy benchmark.")
     parser.add_argument(
@@ -311,7 +342,18 @@ def main() -> None:
         default=3000,
         help="Total number of synthetic files/photos to generate (default: 3000)",
     )
+    parser.add_argument(
+        "--scoped-only",
+        action="store_true",
+        help="Only (re)write queries_scoped.jsonl from the existing queries.jsonl (no corpus rebuild)",
+    )
     args = parser.parse_args()
+    if args.scoped_only:
+        n = write_scoped_queries(
+            args.out_dir / "queries.jsonl", build_all_120_scenarios(), args.out_dir / "queries_scoped.jsonl"
+        )
+        print(f"==> Wrote {n} scoped dev queries -> {args.out_dir / 'queries_scoped.jsonl'}")
+        return
     generate_public_benchmark(args.out_dir, target_files=args.target_files)
 
 

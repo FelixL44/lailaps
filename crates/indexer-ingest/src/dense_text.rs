@@ -30,6 +30,8 @@ const TOP2_WEIGHT: f32 = 0.15;
 /// ~6k words: enough for known-item identity, keeps mbox/CSV/textbook dumps from dominating build time.
 const MAX_DENSE_CHUNKS_PER_DOC: usize = 16;
 const MAX_WORD_CHARS: usize = 64;
+/// A folder scope with at most this many vectors is scanned exactly instead of via filtered HNSW.
+pub(crate) const EXACT_SCAN_MAX: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DenseRepresentation {
@@ -127,6 +129,9 @@ pub struct DenseTextIndex {
     /// usearch key → doc index.
     chunk_doc: Vec<u32>,
     docs: Vec<DenseDoc>,
+    /// `content_blake3` → doc index; a doc's chunks are the contiguous keys from `first_chunk[d]`.
+    by_hash: HashMap<String, u32>,
+    first_chunk: Vec<u64>,
     metrics: DenseBuildMetrics,
 }
 
@@ -220,14 +225,7 @@ impl DenseTextIndex {
         };
         tracing::info!(?metrics, stage = cfg.stage_id, "dense index built");
 
-        Ok(Self {
-            cfg,
-            embedder,
-            index,
-            chunk_doc,
-            docs,
-            metrics,
-        })
+        Ok(Self::assemble(cfg, embedder, index, chunk_doc, docs, metrics))
     }
 
     /// Writes vectors (`dense.usearch`) + chunk→doc map and doc metadata (`dense.json`) into `dir`.
@@ -251,14 +249,27 @@ impl DenseTextIndex {
             ..Default::default()
         })?;
         index.view(&dir.join("dense.usearch").to_string_lossy())?;
-        Ok(Self {
-            cfg,
-            embedder,
-            index,
-            chunk_doc,
-            docs,
-            metrics,
-        })
+        Ok(Self::assemble(cfg, embedder, index, chunk_doc, docs, metrics))
+    }
+
+    fn assemble(
+        cfg: DenseStageConfig,
+        embedder: TextEmbedder,
+        index: Index,
+        chunk_doc: Vec<u32>,
+        docs: Vec<DenseDoc>,
+        metrics: DenseBuildMetrics,
+    ) -> Self {
+        let by_hash = docs.iter().enumerate().map(|(i, d)| (d.content_blake3.clone(), i as u32)).collect();
+        let first_chunk = docs
+            .iter()
+            .scan(0u64, |next, d| {
+                let first = *next;
+                *next += d.n_chunks as u64;
+                Some(first)
+            })
+            .collect();
+        Self { cfg, embedder, index, chunk_doc, docs, by_hash, first_chunk, metrics }
     }
 
     pub fn stage_id(&self) -> &'static str {
@@ -270,19 +281,38 @@ impl DenseTextIndex {
     }
 
     pub fn search(&self, query: &str, top_k: usize) -> Result<Vec<SearchResultHit>> {
+        self.search_in(query, top_k, None)
+    }
+
+    /// `allowed`: content hashes inside a folder scope (hard filter, applied during the search).
+    pub fn search_in(&self, query: &str, top_k: usize, allowed: Option<&HashSet<String>>) -> Result<Vec<SearchResultHit>> {
         if self.chunk_doc.is_empty() {
             return Ok(Vec::new());
+        }
+        let small = allowed.and_then(|a| {
+            scope_keys(a.iter().filter_map(|h| self.by_hash.get(h)).map(|&d| {
+                let first = self.first_chunk[d as usize];
+                first..first + self.docs[d as usize].n_chunks as u64
+            }))
+        });
+        if small.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(Vec::new()); // nothing with text in scope: skip the query embedding
         }
         let q = self.embedder.embed_query(query)?;
         // Over-fetch chunks so multi-chunk docs cannot crowd single-chunk docs out of top_k.
         let k = (top_k * 8).max(100).min(self.chunk_doc.len());
-        let m = self.index.search(&q, k)?;
+        let sims = match allowed {
+            None => {
+                let m = self.index.search(&q, k)?;
+                m.keys.into_iter().zip(m.distances).map(|(key, d)| (key, 1.0 - d)).collect()
+            }
+            Some(a) => search_in_scope(&self.index, &q, k, small.as_deref(), |key| {
+                a.contains(&self.docs[self.chunk_doc[key as usize] as usize].content_blake3)
+            })?,
+        };
         let mut per_doc: HashMap<u32, Vec<f32>> = HashMap::new();
-        for (key, dist) in m.keys.iter().zip(&m.distances) {
-            per_doc
-                .entry(self.chunk_doc[*key as usize])
-                .or_default()
-                .push(1.0 - dist);
+        for (key, sim) in sims {
+            per_doc.entry(self.chunk_doc[key as usize]).or_default().push(sim);
         }
         let mut scored: Vec<(u32, f32)> = per_doc
             .into_iter()
@@ -304,6 +334,49 @@ impl DenseTextIndex {
             })
             .collect())
     }
+}
+
+/// Collects the vector keys of a folder scope, or `None` once there are more than
+/// [`EXACT_SCAN_MAX`] (then filtered HNSW is cheaper than an exact scan).
+pub(crate) fn scope_keys(ranges: impl Iterator<Item = std::ops::Range<u64>>) -> Option<Vec<u64>> {
+    let mut keys = Vec::new();
+    for r in ranges {
+        keys.extend(r);
+        if keys.len() > EXACT_SCAN_MAX {
+            return None;
+        }
+    }
+    Some(keys)
+}
+
+/// Nearest neighbours (key, cosine) best-first, restricted to a scope. With the scope's keys
+/// (`small`) it scans them exactly, because filtered HNSW can run dry on a tiny folder; otherwise
+/// USearch applies `allow` while it walks the graph.
+pub(crate) fn search_in_scope(
+    index: &Index,
+    q: &[f32],
+    k: usize,
+    small: Option<&[u64]>,
+    allow: impl Fn(u64) -> bool,
+) -> Result<Vec<(u64, f32)>> {
+    let Some(keys) = small else {
+        let m = index.filtered_search(q, k, allow)?;
+        return Ok(m.keys.into_iter().zip(m.distances).map(|(key, d)| (key, 1.0 - d)).collect());
+    };
+    let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+    let qn = norm(q);
+    let mut buf = vec![0f32; index.dimensions()];
+    let mut out = Vec::with_capacity(keys.len());
+    for &key in keys {
+        if index.get(key, &mut buf)? == 0 {
+            continue;
+        }
+        let dot: f32 = q.iter().zip(&buf).map(|(a, b)| a * b).sum();
+        out.push((key, dot / (qn * norm(&buf))));
+    }
+    out.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    out.truncate(k);
+    Ok(out)
 }
 
 /// Texts to embed for one document under the given representation.
@@ -386,6 +459,33 @@ mod tests {
         assert_eq!(representation_units(DenseRepresentation::SplitContext, "[H]", &huge).len(), MAX_DENSE_CHUNKS_PER_DOC);
         let blob = format!("Rechnung {} Betrag", "A".repeat(5000));
         assert_eq!(representation_units(DenseRepresentation::SplitContext, "[H]", &blob), vec!["[H]\nRechnung Betrag".to_string()]);
+    }
+
+    #[test]
+    fn scoped_vector_search_never_leaves_the_scope() {
+        let index = Index::new(&IndexOptions {
+            dimensions: 2,
+            metric: MetricKind::Cos,
+            quantization: ScalarKind::F16,
+            ..Default::default()
+        })
+        .unwrap();
+        index.reserve(4).unwrap();
+        for (k, v) in [[1.0f32, 0.0], [0.9, 0.1], [0.0, 1.0], [0.7, 0.7]].iter().enumerate() {
+            index.add(k as u64, v).unwrap();
+        }
+        let q = [1.0f32, 0.0];
+        // Exact scan over the scope's keys: best-first cosines, nothing else.
+        let exact = search_in_scope(&index, &q, 10, Some(&[2, 3]), |_| unreachable!()).unwrap();
+        assert_eq!(exact.iter().map(|x| x.0).collect::<Vec<_>>(), [3, 2]);
+        assert!((exact[0].1 - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-2);
+        // Filtered HNSW for large scopes.
+        let filtered = search_in_scope(&index, &q, 10, None, |k| k % 2 == 1).unwrap();
+        assert!(!filtered.is_empty() && filtered.iter().all(|x| x.0 % 2 == 1));
+        assert_eq!(filtered[0].0, 1);
+
+        assert_eq!(scope_keys([0..3, 7..8].into_iter()), Some(vec![0, 1, 2, 7]));
+        assert_eq!(scope_keys(std::iter::once(0..EXACT_SCAN_MAX as u64 + 1)), None);
     }
 
     #[test]
