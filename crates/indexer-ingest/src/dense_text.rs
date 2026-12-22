@@ -242,7 +242,7 @@ impl DenseTextIndex {
     pub(crate) fn open(dir: &Path, workspace_root: &Path, cfg: DenseStageConfig) -> Result<Self> {
         let (chunk_doc, docs, metrics): (Vec<u32>, Vec<DenseDoc>, DenseBuildMetrics) =
             serde_json::from_slice(&std::fs::read(dir.join("dense.json"))?)?;
-        let embedder = TextEmbedder::load(workspace_root, cfg.model, cfg.dims)?;
+        let embedder = TextEmbedder::load_for_queries(workspace_root, cfg.model, cfg.dims)?;
         anyhow::ensure!(embedder.dims() == metrics.dims, "dense index dims mismatch");
         let index = Index::new(&IndexOptions {
             dimensions: metrics.dims,

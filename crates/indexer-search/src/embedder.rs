@@ -22,6 +22,9 @@ use llama_cpp_2::{send_logs_to_tracing, LogOptions};
 
 /// Max tokens per embedded text (chunks are ≤ ~800 est. tokens; longer inputs are truncated).
 pub const EMBED_MAX_TOKENS: usize = 2048;
+/// Search-time context: instruction + query fit easily. KV cache and compute buffers scale with
+/// the context, so the warm daemon saves ~8× of both versus the indexing context.
+pub const QUERY_MAX_TOKENS: usize = 256;
 
 /// Document tokens the cross-encoder sees per candidate (latency scales linearly with this).
 pub const RERANK_MAX_DOC_TOKENS: usize = 256;
@@ -97,14 +100,26 @@ pub struct TextEmbedder {
     model: ManuallyDrop<Box<LlamaModel>>,
     /// Matryoshka output dims (`None` = full native width).
     dims: Option<usize>,
+    max_tokens: usize,
     gguf_path: PathBuf,
 }
 
 impl TextEmbedder {
-    pub fn load(
+    /// Indexing embedder (`EMBED_MAX_TOKENS` context for document chunks).
+    pub fn load(workspace_root: &Path, kind: EmbeddingModelKind, dims: Option<usize>) -> Result<Self> {
+        Self::load_with_context(workspace_root, kind, dims, EMBED_MAX_TOKENS)
+    }
+
+    /// Warm search embedder: same weights, `QUERY_MAX_TOKENS` context (far less RAM).
+    pub fn load_for_queries(workspace_root: &Path, kind: EmbeddingModelKind, dims: Option<usize>) -> Result<Self> {
+        Self::load_with_context(workspace_root, kind, dims, QUERY_MAX_TOKENS)
+    }
+
+    fn load_with_context(
         workspace_root: &Path,
         kind: EmbeddingModelKind,
         dims: Option<usize>,
+        max_tokens: usize,
     ) -> Result<Self> {
         let gguf_path = workspace_root.join(kind.gguf_rel_path());
         anyhow::ensure!(
@@ -122,7 +137,7 @@ impl TextEmbedder {
         let (n, seqs) = if kind == EmbeddingModelKind::Qwen3Reranker06B {
             ((RERANK_SEQS * RERANK_SEQ_TOKENS) as u32, RERANK_SEQS as u32)
         } else {
-            (EMBED_MAX_TOKENS as u32, 1)
+            (max_tokens as u32, 1)
         };
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8)) as i32;
         let ctx_params = LlamaContextParams::default()
@@ -146,6 +161,7 @@ impl TextEmbedder {
             ctx: ManuallyDrop::new(RefCell::new(ctx)),
             model: ManuallyDrop::new(model),
             dims,
+            max_tokens,
             gguf_path,
         })
     }
@@ -181,10 +197,10 @@ impl TextEmbedder {
         anyhow::ensure!(self.kind != EmbeddingModelKind::Qwen3Reranker06B, "use rerank_logit() for the reranker");
         let vocab = self.model.vocab();
         let mut tokens = vocab.tokenize(text.as_bytes(), true, false);
-        tokens.truncate(EMBED_MAX_TOKENS);
+        tokens.truncate(self.max_tokens);
         // Qwen3-Embedding pools the final <|endoftext|>; add it if the GGUF tokenizer did not.
         if self.kind.is_qwen_embedding() && tokens.last() != Some(&vocab.eos()) {
-            if tokens.len() == EMBED_MAX_TOKENS {
+            if tokens.len() == self.max_tokens {
                 tokens.pop();
             }
             tokens.push(vocab.eos());

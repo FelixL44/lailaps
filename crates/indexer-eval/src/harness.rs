@@ -123,12 +123,17 @@ pub fn run_evaluation(
     let mut by_primary: HashMap<EvalSlice, Vec<QueryMetrics>> = HashMap::new();
     let mut by_multi: HashMap<EvalSlice, Vec<QueryMetrics>> = HashMap::new();
     let mut latencies_ms = Vec::with_capacity(selected.len());
+    // macOS hands freed allocator pages back lazily, so one end-of-run sample swings by
+    // ±400 MiB; the median over per-query samples is the stable warm footprint.
+    let (mut footprints, mut residents) = (Vec::new(), Vec::new());
 
     for q in &selected {
         let t0 = Instant::now();
         let raw_hits = system.search(q, config.top_k)?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         latencies_ms.push(elapsed_ms);
+        footprints.extend(current_memory_footprint_bytes());
+        residents.extend(current_resident_bytes());
 
         let mut resolved_hashes = Vec::with_capacity(raw_hits.len());
         for hit in raw_hits {
@@ -159,11 +164,9 @@ pub fn run_evaluation(
         by_multi_slice.insert(s.as_str().to_string(), SliceMetrics::from_items(m_items));
     }
 
-    let phys_footprint_mib =
-        current_memory_footprint_bytes().map(|b| b as f64 / (1024.0 * 1024.0));
     let mut system_cost = system.system_cost_override().unwrap_or_default();
-    system_cost.phys_footprint_mib = phys_footprint_mib;
-    system_cost.resident_mib = current_resident_bytes().map(|b| b as f64 / (1024.0 * 1024.0));
+    system_cost.phys_footprint_mib = median_mib(&mut footprints);
+    system_cost.resident_mib = median_mib(&mut residents);
     system_cost.corpus_files = corpus.len();
 
     Ok(EvalRunReport {
@@ -353,4 +356,9 @@ mod tests {
             assert!(!md_out.contains(leaked_probe), "Markdown leaked {leaked_probe}");
         }
     }
+}
+
+fn median_mib(samples: &mut [u64]) -> Option<f64> {
+    samples.sort_unstable();
+    samples.get(samples.len() / 2).map(|&b| b as f64 / (1024.0 * 1024.0))
 }

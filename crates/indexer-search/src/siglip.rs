@@ -55,6 +55,10 @@ impl SiglipEncoder {
                 // Idle ORT workers otherwise busy-spin and steal CPU from llama.cpp between queries.
                 .with_config_entry("session.intra_op.allow_spinning", "0")
                 .map_err(|e| anyhow!("ort spinning: {e}"))?
+                // Explicit CPU EP: ort's default auto-device policy registers CoreML on macOS, which
+                // compiles hundreds of temp `.mlmodelc` partitions per process and diverges from Windows.
+                .with_execution_providers([ort::ep::CPU::default().build()])
+                .map_err(|e| anyhow!("ort cpu ep: {e}"))?
                 .commit_from_file(&p)
                 .map_err(|e| anyhow!("ort load {}: {e}", p.display()))
         };

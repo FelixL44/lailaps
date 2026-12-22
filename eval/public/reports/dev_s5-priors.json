@@ -2,7 +2,7 @@
   "stage_id": "S5-priors-event-geo",
   "dataset_name": "public",
   "split_evaluated": "dev",
-  "timestamp_unix": 1797939704,
+  "timestamp_unix": 1797940781,
   "overall": {
     "query_count": 30,
     "recall_at_1": 0.7,
@@ -139,20 +139,20 @@
   },
   "latency": {
     "query_count": 30,
-    "cold_wake_ms": 73.838583,
-    "warm_p50_ms": 73.948542,
-    "warm_p95_ms": 80.725916,
-    "warm_p99_ms": 85.90100000000001,
-    "warm_mean_ms": 74.64974
+    "cold_wake_ms": 75.99837500000001,
+    "warm_p50_ms": 74.6155,
+    "warm_p95_ms": 77.134542,
+    "warm_p99_ms": 77.66158300000001,
+    "warm_mean_ms": 74.73706024137933
   },
   "system_cost": {
-    "phys_footprint_mib": 1410.5968399047852,
-    "resident_mib": 1619.125,
-    "peak_index_ram_mib": 1331.5968170166016,
-    "index_disk_mib": 7.088930130004883,
-    "kb_per_file": 2.4196881510416666,
+    "phys_footprint_mib": 1454.5188064575195,
+    "resident_mib": 1470.328125,
+    "peak_index_ram_mib": 1378.846908569336,
+    "index_disk_mib": 7.090580940246582,
+    "kb_per_file": 2.420251627604167,
     "corpus_files": 3000,
-    "docs_per_min": 998.0951998859433,
-    "photos_per_min": 869.2025266463933
+    "docs_per_min": 846.1175299415447,
+    "photos_per_min": 875.7557416778735
   }
 }
