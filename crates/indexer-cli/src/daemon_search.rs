@@ -41,6 +41,8 @@ pub enum Job {
     Folders { prefix: String, limit: usize, reply: oneshot::Sender<IpcResponse> },
     /// The index on disk is newer than the loaded one.
     Reload,
+    /// Indexed folders that cannot be reached right now (unplugged or network drive).
+    Offline(Vec<PathBuf>),
 }
 
 /// Starts the search thread. The index owns llama.cpp/ONNX sessions, so it stays on this one
@@ -57,6 +59,7 @@ pub fn spawn_search_worker(index_dir: PathBuf, workspace_root: PathBuf, key: Ind
             Ok((_, rerank)) => tracing::info!(rerank, "search index warm in {} ms", t.elapsed().as_millis()),
             Err(e) => tracing::warn!("search unavailable: {e:#}"),
         }
+        let mut offline: Vec<PathBuf> = Vec::new();
         while let Ok(first) = rx.recv() {
             let mut batch = vec![first];
             batch.extend(rx.try_iter());
@@ -64,13 +67,17 @@ pub fn spawn_search_worker(index_dir: PathBuf, workspace_root: PathBuf, key: Ind
                 .iter()
                 .filter_map(|j| match j {
                     Job::Search(s) => Some(s.request_id),
-                    Job::Folders { .. } | Job::Reload => None,
+                    Job::Folders { .. } | Job::Reload | Job::Offline(_) => None,
                 })
                 .max()
                 .unwrap_or(0);
             for job in batch {
                 let job = match job {
                     Job::Search(s) => s,
+                    Job::Offline(folders) => {
+                        offline = folders;
+                        continue;
+                    }
                     Job::Reload => {
                         let t = Instant::now();
                         match &mut loaded {
@@ -102,7 +109,7 @@ pub fn spawn_search_worker(index_dir: PathBuf, workspace_root: PathBuf, key: Ind
                     error("superseded by a newer search")
                 } else {
                     match &loaded {
-                        Ok((idx, rerank_ok)) => answer(idx, *rerank_ok, &job, Some(&thumbs)),
+                        Ok((idx, rerank_ok)) => answer(idx, *rerank_ok, &job, Some(&thumbs), &offline),
                         Err(e) => error(&format!("Kein Suchindex verfügbar: {e:#}")),
                     }
                 };
@@ -183,19 +190,29 @@ impl Thumbs {
     }
 
     /// The cached thumbnail as a `data:` URL, or `None` after queueing it (photos only).
-    fn get(&self, hash: &str, src: &Path) -> Option<String> {
+    fn get(&self, hash: &str, src: &Path, reachable: bool) -> Option<String> {
         let dst = self.dir.join(format!("{hash}.thumb"));
         match self.key.read_file(&dst) {
             Ok(jpeg) => Some(format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(jpeg))),
             Err(_) => {
-                let _ = self.todo.send((src.to_path_buf(), dst));
+                // A failed source is not tried again, so do not queue one that is only unplugged.
+                if reachable {
+                    let _ = self.todo.send((src.to_path_buf(), dst));
+                }
                 None
             }
         }
     }
 }
 
-fn answer(idx: &HybridIndex, rerank_ok: bool, job: &SearchJob, thumbs: Option<&Thumbs>) -> IpcResponse {
+fn answer(
+    idx: &HybridIndex,
+    rerank_ok: bool,
+    job: &SearchJob,
+    thumbs: Option<&Thumbs>,
+    offline: &[PathBuf],
+) -> IpcResponse {
+    let to_dto = |(i, d): (usize, DetailedHit)| hit_dto(d, thumbs.filter(|_| i < MAX_THUMBS), offline);
     let off = |prefix: &str| job.disabled_priors.iter().any(|k| k.starts_with(prefix));
     let opts = SearchOpts { rerank: job.rerank && rerank_ok, modality_prior: !off("kind:"), time_prior: !off("time") };
     let limit = job.limit.clamp(1, MAX_LIMIT);
@@ -207,13 +224,13 @@ fn answer(idx: &HybridIndex, rerank_ok: bool, job: &SearchJob, thumbs: Option<&T
         return IpcResponse::SearchResults {
             request_id: job.request_id,
             stage: SearchStage::Fast,
-            hits: newest.into_iter().enumerate().map(|(i, d)| hit_dto(d, thumbs.filter(|_| i < MAX_THUMBS))).collect(),
+            hits: newest.into_iter().enumerate().map(to_dto).collect(),
             latency_ms: (t.elapsed().as_secs_f64() * 10_000.0).round() / 10.0,
             priors: Vec::new(),
         };
     }
     let hits = match idx.search_detailed(&job.query, limit, opts, &scope) {
-        Ok(h) => h.into_iter().enumerate().map(|(i, d)| hit_dto(d, thumbs.filter(|_| i < MAX_THUMBS))).collect(),
+        Ok(h) => h.into_iter().enumerate().map(to_dto).collect(),
         Err(e) => return error(&format!("Suche fehlgeschlagen: {e:#}")),
     };
     let (modality, time) = idx.query_priors(&job.query);
@@ -226,7 +243,7 @@ fn answer(idx: &HybridIndex, rerank_ok: bool, job: &SearchJob, thumbs: Option<&T
     }
 }
 
-fn hit_dto(d: DetailedHit, thumbs: Option<&Thumbs>) -> SearchHitDto {
+fn hit_dto(d: DetailedHit, thumbs: Option<&Thumbs>, offline: &[PathBuf]) -> SearchHitDto {
     let mut reasons = Vec::new();
     let mut add = |kind, label: String| reasons.push(HitReasonDto { kind, label });
     if d.keyword {
@@ -248,8 +265,9 @@ fn hit_dto(d: DetailedHit, thumbs: Option<&Thumbs>) -> SearchHitDto {
     }
     let modality = modality_of(&d.hit.filename);
     // shortcut: photos only; PDF page previews need a renderer, add one if the preview column misses it.
+    let is_offline = offline.iter().any(|f| d.hit.abs_path.starts_with(f));
     let thumbnail_path = match (modality, thumbs) {
-        (HitModality::Photo, Some(t)) => t.get(&d.hit.content_blake3, &d.hit.abs_path),
+        (HitModality::Photo, Some(t)) => t.get(&d.hit.content_blake3, &d.hit.abs_path, !is_offline),
         _ => None,
     };
     SearchHitDto {
@@ -257,7 +275,7 @@ fn hit_dto(d: DetailedHit, thumbs: Option<&Thumbs>) -> SearchHitDto {
         abs_path: d.hit.abs_path.to_string_lossy().into_owned(),
         filename: display_name(&d.hit),
         score: d.hit.score,
-        badge: d.hit.badge,
+        badge: if is_offline { format!("Laufwerk nicht verbunden · {}", d.hit.badge) } else { d.hit.badge },
         snippet: d.snippet,
         date: d.date,
         reasons,
@@ -363,7 +381,8 @@ mod tests {
             place: Some("bariloche".into()),
             snippet: None,
         };
-        let dto = hit_dto(d, None);
+        let dto = hit_dto(d.clone(), None, &[]);
+        assert_eq!(hit_dto(d, None, &["/x".into()]).badge, "Laufwerk nicht verbunden · Foto");
         assert_eq!(dto.modality, HitModality::Photo);
         let labels: Vec<_> = dto.reasons.iter().map(|r| r.label.as_str()).collect();
         assert_eq!(labels, ["Bildinhalt", "Ort Bariloche", "Datum Jan 2019"]);
@@ -412,7 +431,7 @@ mod tests {
         std::fs::write(cache.join("legacy.jpg"), b"plaintext").unwrap();
         let thumbs = Thumbs::spawn(cache.clone(), Arc::new(IndexKey::ephemeral().unwrap()));
 
-        assert_eq!(thumbs.get("h1", &src), None, "first answer only queues it");
+        assert_eq!(thumbs.get("h1", &src, true), None, "first answer only queues it");
         let sealed = cache.join("h1.thumb");
         for _ in 0..200 {
             if sealed.is_file() {
@@ -420,12 +439,12 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let url = thumbs.get("h1", &src).expect("thumbnail after the worker ran");
+        let url = thumbs.get("h1", &src, true).expect("thumbnail after the worker ran");
         let jpeg = base64::engine::general_purpose::STANDARD.decode(url.strip_prefix("data:image/jpeg;base64,").unwrap()).unwrap();
         assert_eq!(image::load_from_memory(&jpeg).unwrap().width(), THUMB_SIZE);
         let on_disk = std::fs::read(&sealed).unwrap();
         assert!(image::load_from_memory(&on_disk).is_err() && !on_disk.starts_with(&[0xFF, 0xD8]), "plaintext JPEG on disk");
         assert!(!cache.join("legacy.jpg").exists());
-        assert_eq!(thumbs.get("h2", &dir.path().join("gone.jpg")), None, "undecodable stays without thumbnail");
+        assert_eq!(thumbs.get("h2", &dir.path().join("gone.jpg"), true), None, "undecodable stays without thumbnail");
     }
 }

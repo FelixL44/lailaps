@@ -9,6 +9,7 @@
 
 pub mod fs_watcher;
 pub mod keystore;
+pub mod network;
 pub mod ocr;
 #[cfg(windows)]
 pub mod pipe_security;
@@ -22,6 +23,7 @@ pub use keystore::{
     default_keystore, DbMasterKey, InMemoryKeystore, Keystore, DEFAULT_KEYSTORE_ACCOUNT,
     DEFAULT_KEYSTORE_SERVICE,
 };
+pub use network::is_network_path;
 pub use ocr::{decode_image_rgb_square, default_ocr_engine, OcrBlock, OcrEngine, OcrOutput};
 pub use process::{
     current_memory_footprint_bytes, current_resident_bytes, enter_background_indexing_mode, is_on_battery_power,

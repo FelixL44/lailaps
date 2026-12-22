@@ -289,8 +289,20 @@ impl HybridIndex {
         let mut x = Extraction::default();
         let mut canonical_roots = Vec::new();
         for root in roots {
-            let canonical_root = std::fs::canonicalize(root)
-                .with_context(|| format!("Failed to canonicalize {}", root.display()))?;
+            let canonical_root = match std::fs::canonicalize(root) {
+                Ok(r) => r,
+                // An unplugged or unreachable drive: its files stay in the index as they were.
+                Err(_) if known.as_ref().is_some_and(|k| k.roots.contains(root)) => {
+                    for (path, f) in known_files.iter().filter(|(p, _)| Path::new(p).starts_with(root)) {
+                        x.stamps.push((path.clone(), f.mtime_ns, f.size));
+                        x.outcomes.push(f.doc.clone().map_or(FileProcessOutcome::BlockedSecret, FileProcessOutcome::Indexed));
+                        x.reused += 1;
+                    }
+                    canonical_roots.push(root.clone());
+                    continue;
+                }
+                Err(e) => return Err(e).with_context(|| format!("Failed to canonicalize {}", root.display())),
+            };
             let one = extract_corpus_docs(&canonical_root, workspace_root, known_files)?;
             x.outcomes.extend(one.outcomes);
             x.stamps.extend(one.stamps);
@@ -1439,6 +1451,21 @@ mod tests {
         let expected = rank(&HybridIndex::open(&full, &ws, &key).unwrap());
         assert_eq!(rank(&HybridIndex::open(&v2, &ws, &key).unwrap()), expected);
         assert!(expected.iter().any(|(_, p, _)| p.ends_with("meer.png")) && !expected.iter().any(|(_, p, _)| p.ends_with("alt.txt")));
+
+        // A second root on a drive that is gone: its files stay, local changes still arrive.
+        let drive = tempfile::tempdir().unwrap();
+        std::fs::write(drive.path().join("server.txt"), "Familienstammbaum Urgrossvater Hafenmeister").unwrap();
+        let two = [std::fs::canonicalize(corpus.path()).unwrap(), std::fs::canonicalize(drive.path()).unwrap()];
+        let (d1, d2) = (dir("d1"), dir("d2"));
+        HybridIndex::update(&v2, &two, &ws, mode, (&d1, &key)).unwrap().unwrap();
+        drop(drive);
+        assert!(HybridIndex::update(&d1, &two, &ws, mode, (&d2, &key)).unwrap().is_none(), "only gone, not changed");
+        std::fs::write(at("lokal.txt"), "Gebrauchsanweisung Kaffeemaschine").unwrap();
+        HybridIndex::update(&d1, &two, &ws, mode, (&d2, &key)).unwrap().unwrap();
+        let idx = HybridIndex::open(&d2, &ws, &key).unwrap();
+        assert_eq!(idx.search("Hafenmeister Stammbaum", 1).unwrap()[0].filename, "server.txt");
+        assert_eq!(idx.search("Gebrauchsanweisung Kaffeemaschine", 1).unwrap()[0].filename, "lokal.txt");
+        assert!(HybridIndex::update(&dir("leer3"), &two, &ws, mode, (&dir("d3"), &key)).is_err(), "nothing known: refuse");
 
         // The daemon swaps the data under its loaded models.
         let mut live = HybridIndex::open(&v1, &ws, &key).unwrap();

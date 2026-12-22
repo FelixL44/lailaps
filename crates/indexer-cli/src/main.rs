@@ -1057,8 +1057,8 @@ fn run_build_cmd(paths: &RuntimePaths, roots: &[PathBuf], full: bool, refresh: b
         roots
     };
     for r in roots {
-        // Also protects a refresh: a missing folder (unplugged drive) must not empty the index.
-        anyhow::ensure!(r.is_dir(), "Not a folder: {}", r.display());
+        // A refresh keeps the files of a folder that is gone for now (unplugged or network drive).
+        anyhow::ensure!(refresh || r.is_dir(), "Not a folder: {}", r.display());
     }
     // Build into a sibling dir and swap at the end, so an aborted build never leaves a half index.
     let final_dir = paths.index_dir.join(SEARCH_INDEX_DIR);

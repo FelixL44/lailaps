@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use indexer_core::{IndexKey, RuntimePaths};
 use indexer_ingest::{should_prune_directory, HybridIndex};
-use indexer_os::{default_fs_watcher, FsChangeEvent, FsEventKind};
+use indexer_os::{default_fs_watcher, is_network_path, FsChangeEvent, FsEventKind};
 
 use crate::daemon_search::Job;
 
@@ -21,6 +21,9 @@ const QUIET: Duration = Duration::from_secs(5);
 /// … but not forever, and leave this much time between two updates.
 const MAX_WAIT: Duration = Duration::from_secs(120);
 const MIN_GAP: Duration = Duration::from_secs(30);
+/// How often to check whether drives came or went, and to re-read network folders.
+const DRIVE_CHECK: Duration = Duration::from_secs(15);
+const NETWORK_REREAD: Duration = Duration::from_secs(15 * 60);
 
 pub fn spawn(paths: &RuntimePaths, index_name: &str, key: IndexKey, jobs: mpsc::Sender<Job>) {
     let root_dir = paths.root_dir.clone();
@@ -31,9 +34,11 @@ pub fn spawn(paths: &RuntimePaths, index_name: &str, key: IndexKey, jobs: mpsc::
 
 fn watch(root_dir: &Path, private_dir: &Path, index_dir: &Path, key: &IndexKey, jobs: &mpsc::Sender<Job>) {
     let mut version = index_version(index_dir);
-    let mut watched: Option<(Vec<PathBuf>, tokio::sync::mpsc::Receiver<FsChangeEvent>)> = None;
+    let mut watched: Option<(Vec<PathBuf>, Option<Events>)> = None;
     let mut pending = Pending::default();
     let mut last_update: Option<Instant> = None;
+    let mut offline: Vec<PathBuf> = Vec::new();
+    let mut drives_checked = Instant::now();
     loop {
         // A build from the terminal or the app also lands here.
         let now = index_version(index_dir);
@@ -45,17 +50,25 @@ fn watch(root_dir: &Path, private_dir: &Path, index_dir: &Path, key: &IndexKey, 
             watched = None; // the folders may be others now
         }
         if watched.is_none() && version.is_some() {
-            match HybridIndex::read_roots(index_dir, key).and_then(|r| Ok((default_fs_watcher().subscribe(&r, None)?, r))) {
-                Ok((events, roots)) => {
+            match subscribe(index_dir, key) {
+                Ok((roots, events, gone)) => {
+                    if gone != offline && jobs.send(Job::Offline(gone.clone())).is_err() {
+                        return;
+                    }
+                    offline = gone;
+                    drives_checked = Instant::now();
                     watched = Some((roots, events));
                     // Whatever happened before the subscription is caught by one update. It reads
                     // only names and dates of unchanged files, so no event history is needed.
                     pending.note(Instant::now());
                 }
-                Err(e) => tracing::warn!("folders are not watched: {e:#}"),
+                Err(e) => {
+                    tracing::warn!("folders are not watched, trying again: {e:#}");
+                    std::thread::sleep(DRIVE_CHECK);
+                }
             }
         }
-        if let Some((roots, events)) = &mut watched {
+        if let Some((roots, Some(events))) = &mut watched {
             loop {
                 match events.try_recv() {
                     Ok(e) if concerns_index(&e, roots, private_dir) => pending.note(Instant::now()),
@@ -65,6 +78,16 @@ fn watch(root_dir: &Path, private_dir: &Path, index_dir: &Path, key: &IndexKey, 
                         watched = None; // e.g. an unplugged drive; subscribe again next round
                         break;
                     }
+                }
+            }
+        }
+        if drives_checked.elapsed() >= DRIVE_CHECK {
+            drives_checked = Instant::now();
+            if let Some((roots, _)) = &watched {
+                if unreachable(roots) != offline {
+                    watched = None; // subscribes to what is there now, and updates once
+                } else if last_update.is_none_or(|t| t.elapsed() >= NETWORK_REREAD) && roots.iter().any(|r| is_network_path(r)) {
+                    pending.note(Instant::now());
                 }
             }
         }
@@ -81,6 +104,22 @@ fn watch(root_dir: &Path, private_dir: &Path, index_dir: &Path, key: &IndexKey, 
         }
         std::thread::sleep(POLL);
     }
+}
+
+type Events = tokio::sync::mpsc::Receiver<FsChangeEvent>;
+type Subscription = (Vec<PathBuf>, Option<Events>, Vec<PathBuf>);
+
+/// All indexed folders, the events of the reachable ones (if any), and the unreachable ones.
+fn subscribe(index_dir: &Path, key: &IndexKey) -> anyhow::Result<Subscription> {
+    let roots = HybridIndex::read_roots(index_dir, key)?;
+    let gone = unreachable(&roots);
+    let there: Vec<PathBuf> = roots.iter().filter(|r| !gone.contains(r)).cloned().collect();
+    let events = if there.is_empty() { None } else { Some(default_fs_watcher().subscribe(&there, None)?) };
+    Ok((roots, events, gone))
+}
+
+fn unreachable(roots: &[PathBuf]) -> Vec<PathBuf> {
+    roots.iter().filter(|r| !r.is_dir()).cloned().collect()
 }
 
 /// Changes that wait for an update: first and latest time.
