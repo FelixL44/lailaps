@@ -125,7 +125,7 @@ Ein schwebendes Suchfeld, das auch Laien am Familien-PC ohne Erklärung bedienen
 | `/` am Feldanfang · `Tab` · `⌫` im leeren Feld | Ordner wählen · übernehmen · Chip entfernen |
 | `Esc` | Leert Feld *und* Scope; ist beides leer, schließt das Fenster |
 
-⚠ Die Hinweise in Zeile und Fußzeile zeigen heute immer `⌘`/`⌥`; auf Windows müssen sie `Ctrl`/`Alt` zeigen (FEL-231). Die Tasten selbst funktionieren schon mit beiden.
+✅ Die Hinweise zeigen auf macOS `⌘`/`⌥`, sonst `Ctrl`/`Alt`; die Tasten funktionieren überall mit beiden.
 
 **Drag & Drop.** Treffer (Zeile oder Kachel) in andere Programme ziehen (Mail, Upload-Dialog, Explorer). ✅ Heute nur der Pfad als `text/plain`; ⚠ echtes Ziehen der Datei braucht einen nativen Drag aus der Tauri-Hülle (FEL-231).
 
@@ -144,7 +144,7 @@ Ein schwebendes Suchfeld, das auch Laien am Familien-PC ohne Erklärung bedienen
 - ✅ Einzige Tür nach außen ist `backend.js` → Tauri-Befehle → lokale IPC (Unix Domain Socket / Named Pipe, §6). `thumbnail_path` ist immer ein lokaler Pfad, nie eine URL, und kommt über das Tauri-Asset-Protokoll. ⚠ Der Asset-Scope muss auf den Thumbnail-Cache beschränkt sein, sonst kann die WebView beliebige Dateien lesen (FEL-231).
 - Mock und Fixture enthalten nur synthetische Daten. Geöffnete Treffer als Relevanz-Urteile nur nach `eval/personal/` (FEL-232, abschaltbar).
 
-**Barrierefreiheit.** ✅ `role="dialog"`, beschriftetes Eingabefeld, Chip-Knöpfe mit `aria-label`, sichtbarer Fokus an Chips, `prefers-reduced-motion`. ⚠ Liste und Streifen brauchen noch `listbox`/`option`-Rollen mit `aria-activedescendant`, damit Screenreader die Auswahl ansagen (FEL-231).
+**Barrierefreiheit.** ✅ `role="dialog"`, beschriftetes Eingabefeld, Chip-Knöpfe mit `aria-label`, sichtbarer Fokus an Chips, `prefers-reduced-motion`. ✅ Listen und Streifen haben `listbox`/`option`-Rollen, das Suchfeld nennt die Auswahl über `aria-activedescendant` (mit einem echten Screenreader noch nicht geprüft).
 
 **Entschiedene Fragen (Felix, 22.12.2026).**
 1. *Mehrere Ordner-Chips gleichzeitig?* **nein, ein Chip.** Den häufigsten Fall (mehrere Ordner gleichen Namens) deckt schon „Alle „Fotos““ ab. Ein Chip hält das Bild „ich suche nur hier“ für Laien eindeutig; mehrere Chips würfen die Frage UND oder ODER auf. Der Vertrag (`scope: Vec<String>`) erlaubt mehrere Ordner später ohne IPC-Änderung, wenn FEL-232 (Anteil Scope-Suchen) Bedarf zeigt. Ein neues `/` ersetzt den bestehenden Chip (heutiges Verhalten).

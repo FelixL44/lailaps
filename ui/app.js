@@ -13,6 +13,11 @@
   const parentOf = p => p.replace(/[\\/][^\\/]*$/, '') || '/';
   const pretty = p => p.replace(/^\/Users\/[^/]+/, '~').replace(/^[A-Za-z]:\\Users\\[^\\]+/, '~');
   const fmtDate = d => { const [y, m] = d.split('-'); return MONTHS[+m - 1] + ' ' + y; };
+  // The keys work with both modifiers everywhere; the hints show the ones this system has.
+  const MAC = /Mac/.test(navigator.platform);
+  const CMD = MAC ? '⌘' : 'Ctrl+', ALT = MAC ? '⌥' : 'Alt+';
+  // The input keeps the focus, so screen readers learn the selection through aria-activedescendant.
+  const option = (n, on) => ` id="opt${n}" role="option" aria-selected="${on}"`;
   const ext = f => (f.match(/\.([a-z0-9]+)$/i) || [, '?'])[1].toUpperCase();
   const isFolderMode = () => q.value.startsWith('/') && !/\s/.test(q.value);
 
@@ -135,10 +140,10 @@
   const thumb = h => h.thumbnail_path ? B.thumbUrl(h.thumbnail_path) : '';
   const icon = h => h.modality === 'photo' && h.thumbnail_path ? `<img src="${thumb(h)}" alt="">`
     : `<div class="doc-ico"><b style="background:${TAG_COLOR[h.modality] || TAG_COLOR.other}">${esc(ext(h.abs_path))}</b></div>`;
-  const hotkey = n => (S.pins.has(S.nav[n].abs_path) ? PIN_SVG : '') + (n < 9 ? '⌘' + (n + 1) : '');
+  const hotkey = n => (S.pins.has(S.nav[n].abs_path) ? PIN_SVG : '') + (n < 9 ? CMD + (n + 1) : '');
 
   function rowHtml(h, n, words) {
-    return `<div class="row${n === S.sel ? ' on' : ''}" data-n="${n}" draggable="true">
+    return `<div class="row${n === S.sel ? ' on' : ''}"${option(n, n === S.sel)} data-n="${n}" draggable="true">
       <div class="ico">${icon(h)}</div>
       <div style="min-width:0"><div class="name">${hl(h.filename, words)}</div><div class="sub">${esc(h.badge)}${h.snippet ? ' — ' + hl(h.snippet, words) : ''}</div></div>
       <span class="hk">${hotkey(n)}</span></div>`;
@@ -151,20 +156,27 @@
       ${h.reasons.length ? `<div class="lbl">Gefunden über</div><div class="why">${h.reasons.map(r => `<span>${esc(r.label)}</span>`).join('')}</div>` : ''}
       <div class="lbl">Ort</div><div class="path">${esc(pretty(parentOf(h.abs_path)))}/</div>`;
   }
-  const footKeys = `<span class="keys"><span><kbd>↵</kbd>öffnen</span><span><kbd>⌘1–9</kbd>direkt öffnen</span><span><kbd>⌥P</kbd>anheften</span><span><kbd>␣</kbd>Vorschau</span></span>`;
+  const footKeys = `<span class="keys"><span><kbd>↵</kbd>öffnen</span><span><kbd>${CMD}1–9</kbd>direkt öffnen</span><span><kbd>${ALT}P</kbd>anheften</span><span><kbd>␣</kbd>Vorschau</span></span>`;
+
+  function announce() {
+    const on = body.hidden ? null : body.querySelector('[aria-selected="true"]');
+    q.setAttribute('aria-expanded', String(!!on));
+    if (on) q.setAttribute('aria-activedescendant', on.id); else q.removeAttribute('aria-activedescendant');
+  }
 
   function renderSuggestions(seg) {
     S.nav = [];
     body.hidden = false;
-    if (!S.sugg.length) { body.innerHTML = `<div class="empty">Kein Ordner heißt „${esc(seg)}“. Tippe weiter oder lösche den Schrägstrich, um normal zu suchen.</div>`; return; }
-    body.innerHTML = `<div class="sec" style="padding:10px 18px 2px">Nur in diesem Ordner suchen</div><div class="sugg">${S.sugg.map((s, i) => `
-      <div class="row${i === S.sel ? ' on' : ''}" data-i="${i}"${s.sub ? ' style="padding-left:34px"' : ''}>
+    if (!S.sugg.length) { body.innerHTML = `<div class="empty">Kein Ordner heißt „${esc(seg)}“. Tippe weiter oder lösche den Schrägstrich, um normal zu suchen.</div>`; return announce(); }
+    body.innerHTML = `<div class="sec" style="padding:10px 18px 2px">Nur in diesem Ordner suchen</div><div class="sugg" role="listbox" aria-label="Ordner">${S.sugg.map((s, i) => `
+      <div class="row${i === S.sel ? ' on' : ''}"${option(i, i === S.sel)} data-i="${i}"${s.sub ? ' style="padding-left:34px"' : ''}>
         <div class="ico">${FOLDER_SVG}</div>
         <div style="min-width:0"><div class="name">${s.all ? 'Alle „' + esc(s.label) + '“' : esc(s.label)}</div><div class="sub">${esc(s.hint)}</div></div>
         <div class="count">${s.count} Dateien</div>
       </div>`).join('')}</div>
       <div class="foot"><span class="keys"><span><kbd>Tab</kbd>übernehmen</span><span><kbd>↑</kbd><kbd>↓</kbd>wählen</span></span><span>Ordner aus dem Index</span></div>`;
     body.querySelectorAll('.sugg .row').forEach(r => r.onclick = () => acceptSuggestion(+r.dataset.i));
+    announce();
   }
 
   // Empty field: pinned files and files opened through the search, so the window helps before typing.
@@ -174,7 +186,7 @@
     if (!pinned.length && !recent.length) return null;
     S.nav = [...pinned, ...recent];
     if (S.sel >= S.nav.length) S.sel = 0;
-    return `<div class="cols"><div class="list">`
+    return `<div class="cols"><div class="list" role="listbox" aria-label="Treffer">`
       + (pinned.length ? `<div class="sec">Angeheftet</div>` + pinned.map((h, i) => rowHtml(h, i, [])).join('') : '')
       + (recent.length ? `<div class="sec">Zuletzt geöffnet</div>` + recent.map((h, j) => rowHtml(h, pinned.length + j, [])).join('') : '')
       + `</div><aside class="peek">${peek(S.nav[S.sel], [])}</aside></div><div class="foot"><span>Tippen zum Suchen, <kbd>/</kbd> für Ordner</span>${footKeys}</div>`;
@@ -188,13 +200,14 @@
       html = `<div class="empty">${esc(S.error)}</div>`;
     } else if (!S.last) {
       html = homeHtml();
-      if (html === null) { S.nav = []; body.hidden = true; body.innerHTML = ''; return; }
+      if (html === null) { S.nav = []; body.hidden = true; body.innerHTML = ''; return announce(); }
     } else {
       html = resultsHtml(S.last);
     }
     body.hidden = false;
     body.innerHTML = html;
     bind();
+    announce();
   }
 
   function resultsHtml(resp) {
@@ -217,10 +230,10 @@
       const sc = S.scopes[0];
       html += `<div class="empty">Keine Treffer${sc ? ` in „${esc(sc.label)}“` : ''}.${sc ? `<button id="dropScope">Überall suchen</button>` : ''}</div>`;
     } else {
-      html += `<div class="cols"><div class="list">`;
+      html += `<div class="cols"><div class="list" role="listbox" aria-label="Treffer">`;
       if (strip.length) {
         html += `<div class="sec">Fotos</div><div class="strip">${strip.map((h, i) => `
-          <div class="tile${i === S.sel ? ' on' : ''}" data-n="${i}" draggable="true" title="${esc(h.filename)}"><img src="${thumb(h)}" alt="${esc(h.filename)}">${i < 9 ? `<b class="hk">⌘${i + 1}</b>` : ''}<span>${h.date ? esc(fmtDate(h.date)) : ''}</span></div>`).join('')}</div>`;
+          <div class="tile${i === S.sel ? ' on' : ''}"${option(i, i === S.sel)} data-n="${i}" draggable="true" title="${esc(h.filename)}"><img src="${thumb(h)}" alt="${esc(h.filename)}">${i < 9 ? `<b class="hk">${CMD}${i + 1}</b>` : ''}<span>${h.date ? esc(fmtDate(h.date)) : ''}</span></div>`).join('')}</div>`;
         if (docs.length) html += `<div class="sec">Dokumente</div>`;
       }
       html += docs.map((h, j) => rowHtml(h, strip.length + j, words)).join('');
