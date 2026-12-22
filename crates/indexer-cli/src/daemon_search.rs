@@ -186,6 +186,17 @@ fn answer(idx: &HybridIndex, rerank_ok: bool, job: &SearchJob, thumbs: Option<&T
     let limit = job.limit.clamp(1, MAX_LIMIT);
     let scope: Vec<PathBuf> = job.scope.iter().map(PathBuf::from).collect();
     let t = Instant::now();
+    if job.query.trim().is_empty() {
+        // A chosen folder without a query lists its newest files (PLAN §3.4); nothing to refine.
+        let newest = if scope.is_empty() { Vec::new() } else { idx.newest(limit, &scope) };
+        return IpcResponse::SearchResults {
+            request_id: job.request_id,
+            stage: SearchStage::Fast,
+            hits: newest.into_iter().enumerate().map(|(i, d)| hit_dto(d, thumbs.filter(|_| i < MAX_THUMBS))).collect(),
+            latency_ms: (t.elapsed().as_secs_f64() * 10_000.0).round() / 10.0,
+            priors: Vec::new(),
+        };
+    }
     let hits = match idx.search_detailed(&job.query, limit, opts, &scope) {
         Ok(h) => h.into_iter().enumerate().map(|(i, d)| hit_dto(d, thumbs.filter(|_| i < MAX_THUMBS))).collect(),
         Err(e) => return error(&format!("Suche fehlgeschlagen: {e:#}")),

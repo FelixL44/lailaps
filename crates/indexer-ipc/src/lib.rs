@@ -34,6 +34,7 @@ pub enum IpcRequest {
         #[serde(default)]
         rerank: bool,
         /// Absolute folder paths (subfolders included). A hard filter, unlike the soft time/type priors.
+        /// With an empty `query`, the answer is the newest files in these folders.
         #[serde(default)]
         scope: Vec<String>,
         /// `QueryPriorDto::key`s from an earlier answer that the user switched off.

@@ -200,13 +200,15 @@
   function resultsHtml(resp) {
     const { hits, priors } = resp, words = queryWords();
     const photos = hits.filter(h => h.modality === 'photo');
-    const useStrip = photos.length >= 3 && hits.slice(0, 3).some(h => h.modality === 'photo');
+    const useStrip = q.value.trim() && photos.length >= 3 && hits.slice(0, 3).some(h => h.modality === 'photo');
     const strip = useStrip ? photos.slice(0, 8) : [];
     const docs = useStrip ? hits.filter(h => h.modality !== 'photo') : hits;
     S.nav = [...strip, ...docs];
     if (S.sel >= S.nav.length) S.sel = Math.max(0, S.nav.length - 1);
 
-    let html = '';
+    // No query, only a folder: its newest files in date order, photos and documents mixed.
+    const newest = !q.value.trim() && S.scopes.length && hits.length;
+    let html = newest ? `<div class="sec">Neueste in „${esc(S.scopes[0].label)}“</div>` : '';
     if (priors.length) html += `<div class="priors">Verstanden:${priors.map(p => {
       const off = S.disabled.has(p.key);
       return `<span class="prior${off ? ' off' : ''}">${esc(p.label)}<button data-k="${esc(p.key)}" aria-label="${off ? 'Wieder berücksichtigen' : 'Nicht berücksichtigen'}">${off ? '↺' : '×'}</button></span>`;

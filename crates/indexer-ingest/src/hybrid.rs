@@ -634,6 +634,38 @@ impl HybridIndex {
             .collect())
     }
 
+    /// The newest files inside `scope` by content/EXIF date (else mtime): what the UI shows for an
+    /// empty query with a chosen folder. Not a relevance ranking, so scores are 0 and no reasons.
+    pub fn newest(&self, top_k: usize, scope: &[PathBuf]) -> Vec<DetailedHit> {
+        let scope = self.folders.resolve(scope);
+        let mut files: Vec<(&String, &DocMeta)> =
+            scope.allowed.iter().filter_map(|h| self.meta.get_key_value(h)).collect();
+        let date = |m: &DocMeta| m.event_date.clone().or_else(|| m.mtime_date.clone());
+        files.sort_by_cached_key(|(_, m)| (std::cmp::Reverse(date(m)), m.filename.clone()));
+        files
+            .into_iter()
+            .take(top_k)
+            .filter_map(|(h, m)| {
+                Some(DetailedHit {
+                    hit: SearchResultHit {
+                        abs_path: m.paths().find(|p| scope.contains_path(p))?.into(),
+                        content_blake3: h.clone(),
+                        filename: m.filename.clone(),
+                        score: 0.0,
+                        badge: m.badge.clone(),
+                    },
+                    date: date(m),
+                    keyword: false,
+                    semantic: false,
+                    photo: false,
+                    time_match: false,
+                    place: None,
+                    snippet: snippet(&m.rerank_text, ""),
+                })
+            })
+            .collect()
+    }
+
     fn apply_rerank(
         &self,
         query: &str,
@@ -1160,7 +1192,7 @@ mod tests {
             std::fs::write(gross.join(format!("apfelkuchen_{i}.txt")), format!("Apfelkuchen Rezept Nummer {i}: Äpfel, Zimt, Streusel, backen bei 180 Grad")).unwrap();
         }
         std::fs::write(klein.join("oma.txt"), "Omas Kuchen mit Obst aus dem Garten, im Ofen gebacken").unwrap();
-        std::fs::write(klein.join("steuer.txt"), "Einkommensteuerbescheid 2023 Finanzamt").unwrap();
+        std::fs::write(klein.join("steuer.txt"), "Einkommensteuerbescheid Finanzamt, Datum: 14.03.2023").unwrap();
         // Byte-identical copy in both folders: the hit must show the copy inside the scope.
         std::fs::write(klein.join("kopie.txt"), "Apfelkuchen Rezept Nummer 7: Äpfel, Zimt, Streusel, backen bei 180 Grad").unwrap();
         let store = tempfile::tempdir().unwrap();
@@ -1182,6 +1214,13 @@ mod tests {
         let oma = hits.iter().find(|h| h.hit.filename == "oma.txt").expect("small folder lost its semantic match");
         assert!(oma.semantic && !oma.keyword, "found through the vector channel, not BM25");
         assert!(hits.iter().any(|h| h.hit.abs_path == klein.join("kopie.txt")));
+
+        // Empty query + folder: that folder's files, newest first.
+        let newest = idx.newest(10, std::slice::from_ref(&klein));
+        assert_eq!(newest.len(), 3);
+        assert!(newest.iter().all(|h| h.hit.abs_path.starts_with(&klein)));
+        assert!(newest.windows(2).all(|w| w[0].date >= w[1].date), "newest first");
+        assert_eq!(idx.newest(1, std::slice::from_ref(&klein)).len(), 1);
 
         let unscoped = idx.search_detailed("Apfelkuchen backen", 50, opts, &[]).unwrap();
         assert!(!unscoped.iter().take(10).any(|h| h.hit.filename == "oma.txt"), "test premise: oma.txt only wins inside the scope");
