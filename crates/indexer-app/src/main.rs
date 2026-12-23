@@ -1,7 +1,8 @@
 //! Desktop shell around `ui/` (FEL-231): forwards the window's IPC v2 requests to the local daemon,
 //! opens, previews or reveals search hits, and runs `indexer-pur setup | build | daemon` as child
 //! processes. The window gets exactly the commands in `build.rs`; folder choice, re-indexing and the
-//! model download live in the native menu, their status in the window title.
+//! model download live in the tray menu, their status in a line of the window.
+//! The window has no frame and floats like Spotlight: a hotkey shows it, losing the focus hides it.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::collections::HashSet;
@@ -16,17 +17,42 @@ use std::time::Duration;
 use base64::Engine as _;
 use indexer_core::{ArtifactSource, IndexKey, RuntimePaths, PINNED_ARTIFACTS};
 use indexer_ipc::{send_request, IpcRequest, IpcResponse, SearchHitDto};
-use indexer_os::{default_keystore, default_provenance_reader, DEFAULT_KEYSTORE_ACCOUNT, DEFAULT_KEYSTORE_SERVICE};
-use tauri::menu::{Menu, MenuItem, Submenu};
+use indexer_os::{
+    default_keystore, default_provenance_reader, strip_verbatim_prefix, DEFAULT_KEYSTORE_ACCOUNT, DEFAULT_KEYSTORE_SERVICE,
+};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::tray::TrayIconBuilder;
+use tauri::window::{Effect, EffectState, EffectsBuilder};
+use tauri::{
+    AppHandle, LogicalSize, Manager, PhysicalPosition, RunEvent, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tauri_plugin_opener::OpenerExt;
 
 const TITLE: &str = "Indexer Pur";
-/// Brings the window up from any program, and away again.
-const HOTKEY: &str = "Alt+Space";
+/// Offered in the tray menu; the first is the default. Each brings the window up from any program,
+/// and away again.
+const HOTKEYS: [(&str, &str); 4] = if cfg!(target_os = "macos") {
+    [
+        ("Alt+Space", "⌥ Leertaste"),
+        ("Alt+Shift+Space", "⌥⇧ Leertaste"),
+        ("Ctrl+Alt+Space", "⌃⌥ Leertaste"),
+        ("Super+Shift+Space", "⇧⌘ Leertaste"),
+    ]
+} else {
+    [
+        ("Alt+Space", "Alt+Leertaste"),
+        ("Alt+Shift+Space", "Alt+Umschalt+Leertaste"),
+        ("Ctrl+Alt+Space", "Strg+Alt+Leertaste"),
+        ("Ctrl+Shift+Space", "Strg+Umschalt+Leertaste"),
+    ]
+};
+const WIDTH: f64 = 720.0;
+/// Height of the bare search field; the page asks for more once it has something to show.
+const MIN_HEIGHT: f64 = 62.0;
+const MAX_HEIGHT: f64 = 640.0;
 const GEONAMES_GZ: &str = "assets/geonames/cities15000_enriched.tsv.gz";
 
 /// Never opened or revealed, even when the daemon returns them as hits.
@@ -52,6 +78,10 @@ struct AppState {
     busy: AtomicBool,
     /// The open Quick Look window (macOS).
     preview: Mutex<Option<Child>>,
+    /// A native dialog is open. It takes the focus, but the window must not hide then.
+    dialog: AtomicBool,
+    /// Last status text, for a page that finishes loading after it was set.
+    status: Mutex<String>,
 }
 
 #[tauri::command]
@@ -73,7 +103,7 @@ async fn ipc(state: State<'_, AppState>, request: IpcRequest) -> Result<IpcRespo
 #[tauri::command]
 fn open_path(app: AppHandle, state: State<'_, AppState>, path: String) -> Result<(), String> {
     let p = checked_hit(&state.hits.lock().unwrap(), &path)?;
-    app.opener().open_path(p.to_string_lossy(), None::<&str>).map_err(|e| e.to_string())
+    app.opener().open_path(strip_verbatim_prefix(&p).to_string_lossy(), None::<&str>).map_err(|e| e.to_string())
 }
 
 /// Shows a hit in Finder/Explorer, or in the Photos app when it lives in a Photos library.
@@ -86,7 +116,7 @@ async fn reveal_path(app: AppHandle, state: State<'_, AppState>, path: String) -
             return Ok(());
         }
     }
-    app.opener().reveal_item_in_dir(p).map_err(|e| e.to_string())
+    app.opener().reveal_item_in_dir(strip_verbatim_prefix(&p)).map_err(|e| e.to_string())
 }
 
 /// The id of a photo inside an Apple Photos library: `….photoslibrary/originals/C/<UUID>[_n].heic`.
@@ -207,26 +237,70 @@ fn write_home(paths: &RuntimePaths, key: &IndexKey, hits: &HashSet<String>, mut 
 
 #[tauri::command]
 fn hide_window(app: AppHandle) {
-    // macOS gives the focus back to the previous program only when the whole app hides. Elsewhere
-    // the window stays in the taskbar, so it can be found without the hotkey.
+    // macOS gives the focus back to the previous program only when the whole app hides.
     #[cfg(target_os = "macos")]
     let _ = app.hide();
     #[cfg(not(target_os = "macos"))]
     if let Some(w) = app.get_webview_window("main") {
-        let _ = w.minimize();
+        let _ = w.hide();
+    }
+}
+
+/// The page reports the height of its content; the window is exactly as tall as the panel.
+#[tauri::command]
+fn fit_window(app: AppHandle, height: f64) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.set_size(LogicalSize::new(WIDTH, height.clamp(MIN_HEIGHT, MAX_HEIGHT)));
     }
 }
 
 fn toggle_window(app: &AppHandle) {
+    match app.get_webview_window("main") {
+        Some(w) if w.is_focused().unwrap_or(false) => hide_window(app.clone()),
+        _ => show_window(app),
+    }
+}
+
+/// Centred in the upper third of the screen that has the mouse pointer.
+fn show_window(app: &AppHandle) {
     let Some(w) = app.get_webview_window("main") else { return };
-    if w.is_focused().unwrap_or(false) {
-        return hide_window(app.clone());
+    let screen = w.cursor_position().ok().and_then(|c| w.monitor_from_point(c.x, c.y).ok().flatten());
+    if let Some(m) = screen {
+        let (pos, size) = (m.position(), m.size());
+        let x = pos.x + (size.width as i32 - (WIDTH * m.scale_factor()) as i32) / 2;
+        let _ = w.set_position(PhysicalPosition::new(x, pos.y + size.height as i32 / 5));
     }
     #[cfg(target_os = "macos")]
     let _ = app.show();
-    let _ = w.unminimize();
     let _ = w.show();
     let _ = w.set_focus();
+}
+
+/// Like Spotlight, a click elsewhere puts the window away. Not while a dialog or the preview has the focus.
+fn on_focus_lost(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let previewing = matches!(st.preview.lock().unwrap().as_mut().map(Child::try_wait), Some(Ok(None)));
+    if !st.dialog.load(Ordering::SeqCst) && !previewing {
+        hide_window(app.clone());
+    }
+}
+
+/// Not private, so a plain file: the position in `HOTKEYS`.
+fn hotkey_file(paths: &RuntimePaths) -> PathBuf {
+    paths.index_dir.join("hotkey")
+}
+
+fn load_hotkey(paths: &RuntimePaths) -> usize {
+    let saved = std::fs::read_to_string(hotkey_file(paths)).unwrap_or_default();
+    HOTKEYS.iter().position(|(keys, _)| *keys == saved.trim()).unwrap_or(0)
+}
+
+/// Switches to hotkey `n`. `false` when another program already owns it; the old one is gone then too,
+/// so the menu never shows a key that does something else.
+fn set_hotkey(app: &AppHandle, n: usize) -> bool {
+    let keys = app.global_shortcut();
+    let _ = keys.unregister_all();
+    keys.register(HOTKEYS[n].0).is_ok()
 }
 
 /// Hits only, regular files only, no executable types. The extension is read from the resolved
@@ -322,7 +396,7 @@ fn stop_own_daemon(st: &AppState) {
     let _ = child.wait();
 }
 
-/// Runs `indexer-pur <args>` to completion; each output line shows up in the window title.
+/// Runs `indexer-pur <args>` to completion; each output line shows up as the status.
 fn run_job(app: &AppHandle, label: &str, args: &[OsString]) -> Result<(), String> {
     let st = app.state::<AppState>();
     status(app, &format!("{label} …"));
@@ -349,22 +423,35 @@ fn run_job(app: &AppHandle, label: &str, args: &[OsString]) -> Result<(), String
     Err(format!("{label} fehlgeschlagen ({code}): {last}"))
 }
 
+/// Shows `text` in the window until the next status; empty removes the line.
 fn status(app: &AppHandle, text: &str) {
+    *app.state::<AppState>().status.lock().unwrap() = text.to_string();
+    push_status(app);
+}
+
+fn push_status(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
-        let _ = w.set_title(&if text.is_empty() { TITLE.to_string() } else { format!("{TITLE} – {text}") });
+        let text = serde_json::json!(*app.state::<AppState>().status.lock().unwrap());
+        let _ = w.eval(format!("window.showStatus?.({text})"));
     }
 }
 
+/// Runs a blocking native dialog without the window hiding behind it.
+fn dialog<T>(app: &AppHandle, show: impl FnOnce() -> T) -> T {
+    let open = &app.state::<AppState>().dialog;
+    open.store(true, Ordering::SeqCst);
+    let answer = show();
+    open.store(false, Ordering::SeqCst);
+    answer
+}
+
 fn ask(app: &AppHandle, text: &str, yes: &str, no: &str) -> bool {
-    app.dialog()
-        .message(text)
-        .title(TITLE)
-        .buttons(MessageDialogButtons::OkCancelCustom(yes.into(), no.into()))
-        .blocking_show()
+    let buttons = MessageDialogButtons::OkCancelCustom(yes.into(), no.into());
+    dialog(app, || app.dialog().message(text).title(TITLE).buttons(buttons).blocking_show())
 }
 
 fn tell(app: &AppHandle, text: &str) {
-    app.dialog().message(text).title(TITLE).blocking_show();
+    dialog(app, || app.dialog().message(text).title(TITLE).blocking_show());
 }
 
 /// Bytes `setup` still has to download (size check only; `setup` and the daemon verify SHA-256).
@@ -397,7 +484,7 @@ fn ensure_models(app: &AppHandle) -> bool {
         st.paths.root_dir.display()
     );
     if !ask(app, &text, "Herunterladen", "Später") {
-        status(app, "Modelle fehlen (Menü Index › Modelle herunterladen)");
+        status(app, "Modelle fehlen (Symbol in der Menüleiste › Modelle herunterladen)");
         return false;
     }
     // `setup` unpacks the GeoNames table from <root>/assets; the installer ships it as a resource.
@@ -449,7 +536,7 @@ fn save_folders(paths: &RuntimePaths, key: &IndexKey, folders: &[PathBuf]) -> an
 }
 
 fn pick_folders(app: &AppHandle) -> Option<Vec<PathBuf>> {
-    let picked = app.dialog().file().set_title("Ordner zum Durchsuchen wählen").blocking_pick_folders()?;
+    let picked = dialog(app, || app.dialog().file().set_title("Ordner zum Durchsuchen wählen").blocking_pick_folders())?;
     let folders: Vec<PathBuf> = picked.into_iter().filter_map(|p| p.into_path().ok()).collect();
     (!folders.is_empty()).then_some(folders)
 }
@@ -481,13 +568,11 @@ fn reindex(app: &AppHandle, folders: &[PathBuf]) {
 
 /// Runs a menu or startup flow off the main thread (dialogs block), one at a time.
 fn spawn_flow(app: &AppHandle, flow: fn(&AppHandle)) {
-    let st = app.state::<AppState>();
-    if st.busy.swap(true, Ordering::SeqCst) {
-        tell(app, "Es läuft schon ein Vorgang. Bitte warten, bis er fertig ist.");
-        return;
-    }
     let app = app.clone();
     std::thread::spawn(move || {
+        if app.state::<AppState>().busy.swap(true, Ordering::SeqCst) {
+            return tell(&app, "Es läuft schon ein Vorgang. Bitte warten, bis er fertig ist.");
+        }
         flow(&app);
         app.state::<AppState>().busy.store(false, Ordering::SeqCst);
     });
@@ -549,6 +634,8 @@ fn main() {
         hits: Mutex::new(HashSet::new()),
         busy: AtomicBool::new(false),
         preview: Mutex::new(None),
+        dialog: AtomicBool::new(false),
+        status: Mutex::new(String::new()),
     };
 
     tauri::Builder::default()
@@ -565,52 +652,111 @@ fn main() {
         )
         .manage(state)
         .invoke_handler(tauri::generate_handler![
-            ipc, open_path, reveal_path, preview_path, load_home, save_home, hide_window
+            ipc, open_path, reveal_path, preview_path, load_home, save_home, hide_window, fit_window
         ])
         .setup(|app| {
-            let hotkey = match app.global_shortcut().register(HOTKEY) {
-                Ok(()) => "Suche öffnen: Alt+Leertaste",
-                Err(_) => "Alt+Leertaste ist schon von einem anderen Programm belegt",
-            };
-            // macOS needs the standard menus: without them ⌘V, ⌘C and ⌘Q do nothing.
-            let menu = if cfg!(target_os = "macos") { Menu::default(app.handle())? } else { Menu::new(app)? };
-            menu.append(&Submenu::with_items(
-                app,
-                "Index",
-                true,
-                &[
-                    &MenuItem::with_id(app, "pick", "Ordner wählen und einlesen …", true, None::<&str>)?,
-                    &MenuItem::with_id(app, "reindex", "Neu einlesen", true, None::<&str>)?,
-                    &MenuItem::with_id(app, "setup", "Modelle herunterladen …", true, None::<&str>)?,
-                    &MenuItem::new(app, hotkey, false, None::<&str>)?,
-                ],
-            )?)?;
-            app.set_menu(menu)?;
-            app.on_menu_event(|app, ev| match ev.id().as_ref() {
-                "pick" => spawn_flow(app, pick_and_reindex_flow),
-                "reindex" => spawn_flow(app, reindex_flow),
-                "setup" => spawn_flow(app, setup_flow),
-                _ => {}
-            });
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory); // no Dock icon, like Spotlight
+            // macOS needs the standard menu: without it ⌘V and ⌘C do nothing in the search field.
+            #[cfg(target_os = "macos")]
+            app.set_menu(Menu::default(app.handle())?)?;
 
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+            let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title(TITLE)
-                .inner_size(760.0, 600.0)
+                .inner_size(WIDTH, MIN_HEIGHT)
+                .visible(false)
+                .decorations(false)
+                .resizable(false)
+                .skip_taskbar(true)
+                .visible_on_all_workspaces(true)
+                .transparent(true)
+                .effects(
+                    EffectsBuilder::new()
+                        .effects([Effect::Popover, Effect::Acrylic]) // each system takes the one it knows
+                        .state(EffectState::Active)
+                        .radius(18.0)
+                        .build(),
+                )
                 // Only the bundled UI; any other URL (a link, a redirect) is refused.
                 .on_navigation(|url| url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost"))
                 .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+                .on_page_load(|w, _| push_status(w.app_handle()))
                 .build()?;
-
             let handle = app.handle().clone();
-            spawn_flow(&handle, startup_flow);
+            window.on_window_event(move |ev| match ev {
+                WindowEvent::Focused(false) => on_focus_lost(&handle),
+                // Alt+F4 or ⌘W: put away, not ended. "Beenden" is in the tray menu.
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    hide_window(handle.clone());
+                }
+                _ => {}
+            });
+
+            let chosen = load_hotkey(&app.state::<AppState>().paths);
+            let free = set_hotkey(app.handle(), chosen);
+            let hotkeys: Vec<CheckMenuItem<_>> = HOTKEYS
+                .iter()
+                .enumerate()
+                .map(|(n, (keys, label))| CheckMenuItem::with_id(app, *keys, *label, true, free && n == chosen, None::<&str>))
+                .collect::<Result<_, _>>()?;
+            let hotkey_menu = Submenu::new(app, "Tastenkürzel", true)?;
+            for item in &hotkeys {
+                hotkey_menu.append(item)?;
+            }
+            let item = |id: &str, label: &str| MenuItem::with_id(app, id, label, true, None::<&str>);
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &item("show", "Suche öffnen")?,
+                    &hotkey_menu,
+                    &PredefinedMenuItem::separator(app)?,
+                    &item("pick", "Ordner wählen und einlesen …")?,
+                    &item("reindex", "Neu einlesen")?,
+                    &item("setup", "Modelle herunterladen …")?,
+                    &PredefinedMenuItem::separator(app)?,
+                    &item("quit", "Beenden")?,
+                ],
+            )?;
+            TrayIconBuilder::new()
+                .icon(tauri::include_image!("icons/icon.png"))
+                .tooltip(TITLE)
+                .menu(&menu)
+                .on_menu_event(move |app, ev| match ev.id().as_ref() {
+                    "show" => show_window(app),
+                    "pick" => spawn_flow(app, pick_and_reindex_flow),
+                    "reindex" => spawn_flow(app, reindex_flow),
+                    "setup" => spawn_flow(app, setup_flow),
+                    "quit" => app.exit(0),
+                    keys => {
+                        let Some(n) = HOTKEYS.iter().position(|(k, _)| *k == keys) else { return };
+                        let ok = set_hotkey(app, n);
+                        for (i, item) in hotkeys.iter().enumerate() {
+                            let _ = item.set_checked(ok && i == n);
+                        }
+                        if ok {
+                            let paths = &app.state::<AppState>().paths;
+                            let _ = paths.ensure_private_index_dir();
+                            let _ = std::fs::write(hotkey_file(paths), keys);
+                        } else {
+                            spawn_flow(app, |app| tell(app, "Dieses Tastenkürzel gehört schon einem anderen Programm. Bitte ein anderes wählen."));
+                        }
+                    }
+                })
+                .build(app)?;
+
+            show_window(app.handle());
+            spawn_flow(app.handle(), startup_flow);
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("failed to build the Tauri app")
-        .run(|app, ev| {
-            if let RunEvent::Exit = ev {
-                shut_down(&app.state::<AppState>());
-            }
+        .run(|app, ev| match ev {
+            RunEvent::Exit => shut_down(&app.state::<AppState>()),
+            // Opened again in Finder or Launchpad while it is running.
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen { .. } => show_window(app),
+            _ => {}
         });
 }
 
@@ -686,13 +832,13 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn only_photos_library_files_have_a_photos_id() {
-        const ID: &str = "C366B813-0000-4000-8000-0123456789AB";
+        const ID: &str = "0A1B2C3D-0000-4000-8000-0123456789AB";
         let id = |p: String| photos_uuid(Path::new(&p)).map(str::to_owned);
         let lib = "/x/Photos Library.photoslibrary/originals/C";
         assert_eq!(id(format!("{lib}/{ID}.heic")).as_deref(), Some(ID));
         assert_eq!(id(format!("{lib}/{ID}_3.mov")).as_deref(), Some(ID));
         assert_eq!(id(format!("/x/Fotos/{ID}.heic")), None);
-        assert_eq!(id(format!("{lib}/C366B813-0000-4000-8000-0123456789\"B.heic")), None);
+        assert_eq!(id(format!("{lib}/0A1B2C3D-0000-4000-8000-0123456789\"B.heic")), None);
         assert_eq!(id(format!("{lib}/IMG_1.heic")), None);
     }
 
@@ -705,5 +851,88 @@ mod tests {
         let alias = format!("{}.", exe.display());
         let hits: HashSet<String> = [alias.clone()].into_iter().collect();
         assert!(checked_hit(&hits, &alias).is_err());
+    }
+
+    /// An error instead of a hang when Windows answers with a message box.
+    #[cfg(windows)]
+    fn within_30s(f: impl FnOnce() -> Result<(), String> + Send + 'static) -> Result<(), String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(f()));
+        rx.recv_timeout(Duration::from_secs(30)).unwrap_or_else(|_| Err("no answer within 30 s (a message box?)".into()))
+    }
+
+    /// A file in a folder with an umlaut and spaces, as the `\\?\` path the daemon's hits carry (FEL-239).
+    #[cfg(windows)]
+    fn canonicalized_hit(root: &Path, name: &str) -> PathBuf {
+        let dir = root.join("Fotos Größe Übersicht");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(name), b"x").unwrap();
+        let real = std::fs::canonicalize(dir.join(name)).unwrap();
+        assert!(real.to_string_lossy().starts_with(r"\\?\"), "test premise");
+        real
+    }
+
+    /// Opens through a throwaway file type (HKCU, removed again) whose program notes the path it got.
+    #[cfg(windows)]
+    #[test]
+    fn canonicalized_hit_opens() {
+        const KEYS: [&str; 2] = [r"HKCU\Software\Classes\.indexerpurtest", r"HKCU\Software\Classes\indexerpurtest"];
+        struct Cleanup;
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for key in KEYS {
+                    let _ = Command::new("reg").args(["delete", key, "/f"]).output();
+                }
+            }
+        }
+        let _cleanup = Cleanup;
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("opened.log");
+        let set = |key: &str, value: &str| {
+            let out = Command::new("reg").args(["add", key, "/ve", "/d", value, "/f"]).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        set(KEYS[0], "indexerpurtest");
+        set(
+            &format!(r"{}\shell\open\command", KEYS[1]),
+            &format!(r#"cmd.exe /d /c echo "%1">"{}""#, marker.display()),
+        );
+        let real = canonicalized_hit(dir.path(), "scan 1.indexerpurtest");
+        // The raw path is only logged: it shows whether the app needs `strip_verbatim_prefix` at all.
+        let [stripped, _raw] = [strip_verbatim_prefix(&real), real].map(|path| {
+            let _ = std::fs::remove_file(&marker);
+            let p = path.to_string_lossy().into_owned();
+            let result = within_30s(move || tauri_plugin_opener::open_path(p, None::<&str>).map_err(|e| e.to_string()));
+            for _ in 0..100 {
+                if std::fs::metadata(&marker).is_ok_and(|m| m.len() > 0) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let got = std::fs::read(&marker).map(|b| String::from_utf8_lossy(&b).trim().to_owned());
+            println!("open {}: {result:?}, program got: {got:?}", path.display());
+            result.is_ok() && got.is_ok_and(|g| g.contains("scan 1.indexerpurtest"))
+        });
+        assert!(stripped);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn canonicalized_hit_is_revealed() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = canonicalized_hit(dir.path(), "scan 1.txt");
+        let plain = strip_verbatim_prefix(&real);
+        // Network drive form, via the C$ admin share (needs an administrator, which the CI runner is).
+        let share = PathBuf::from(format!(r"\\localhost\{}", plain.to_string_lossy().replacen(':', "$", 1)));
+        let real_share = std::fs::canonicalize(&share).expect("admin share C$ reachable");
+        // The raw paths are only logged, as in `canonicalized_hit_opens`.
+        let paths = [plain, strip_verbatim_prefix(&real_share), real, real_share];
+        let [local, network, _raw_local, _raw_network] = paths.map(|path| {
+            let p = path.clone();
+            let result = within_30s(move || tauri_plugin_opener::reveal_item_in_dir(p).map_err(|e| e.to_string()));
+            println!("reveal {}: {result:?}", path.display());
+            result.is_ok()
+        });
+        assert_eq!([local, network], [true, true], "[local, network]");
     }
 }

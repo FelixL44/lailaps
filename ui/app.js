@@ -344,10 +344,15 @@
     });
     q.value = '/Fotos Hund im Schnee'; onInput();
   } else {
-    document.body.classList.add('app');
+    document.body.classList.add('app', MAC ? 'mac' : 'other');
+    // The window has no frame and is as tall as the panel.
+    new ResizeObserver(() => B.fit(panel.offsetHeight)).observe(panel);
     window.addEventListener('focus', () => { q.focus(); q.select(); }); // the hotkey: type over the last search
     render();
   }
+  // The shell reports indexing progress and missing models here.
+  window.showStatus = text => { $('status').textContent = text; $('status').hidden = !text; };
+
   loadHome();
   q.focus();
 })();

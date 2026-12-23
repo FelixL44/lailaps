@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main",
-  "description": "The search window may only talk to the local daemon, open/preview/reveal search hits, keep pins and history, and hide itself.",
+  "description": "The search window may only talk to the local daemon, open/preview/reveal search hits, keep pins and history, and size or hide itself.",
   "windows": ["main"],
-  "permissions": ["allow-ipc", "allow-open-path", "allow-reveal-path", "allow-preview-path", "allow-load-home", "allow-save-home", "allow-hide-window"]
+  "permissions": ["allow-ipc", "allow-open-path", "allow-reveal-path", "allow-preview-path", "allow-load-home", "allow-save-home", "allow-hide-window", "allow-fit-window"]
 }

@@ -90,6 +90,8 @@ body {
 .scope button:hover, .prior button:hover { opacity: 1; background: var(--chip); }
 .scope button:focus-visible, .prior button:focus-visible, .ex:focus-visible { outline: 2px solid var(--sel); outline-offset: 1px; }
 
+.status { padding: 0 18px 12px 50px; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
 .body { border-top: 1px solid var(--divider); }
 .body[hidden] { display: none; }
 .priors { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; padding: 8px 18px 0; font-size: 12px; color: var(--muted); }
@@ -175,7 +177,11 @@ mark { background: var(--mark); color: inherit; border-radius: 3px; padding: 0 1
   .keys { display: none; }
 }
 @media (prefers-reduced-motion: reduce) { .panel { transition: none; } }
-body.app { background: transparent; }
+/* In the app the window is the panel: the system draws the glass, the shadow and the round corners. */
+body.app { background: transparent; padding: 0; overflow: hidden; }
 body.app .desk { padding-block: 0; }
+body.app .panel { width: 100%; border: 0; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
+body.app.mac .panel { background: transparent; }
+body.app .toast { bottom: 12px; }
 .muted { color: var(--muted); }
 .helper code { font-family: var(--mono); }

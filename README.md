@@ -7,6 +7,14 @@ Blitzschneller, 100 % lokaler, multimodaler Datei- und Foto-Indexer für **macOS
 
 Siehe [PLAN.md](./PLAN.md) für Leitfrage, Evaluationsdesign, Cross-Platform-Architektur, Ablationsplan und Meilensteine.
 
+## App auf dem Mac
+
+```bash
+make app
+```
+
+Installiert `Indexer Pur.app` nach `/Applications`. `⌥Leertaste` öffnet die Suche, alles Weitere liegt im Lupen-Symbol in der Menüleiste.
+
 ## Benchmark reproduzieren
 
 Voraussetzungen (macOS): Rust (stable), Xcode Command Line Tools, `cmake`, [`uv`](https://docs.astral.sh/uv/), rund 10 GB Platz. Den Klon nicht in einen versteckten Ordner oder nach `/tmp` legen, sonst indexiert Spotlight das Testkorpus nicht.

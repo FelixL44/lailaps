@@ -1,7 +1,12 @@
-.PHONY: build setup verify test verify-sandbox corpus-public eval-public eval-baselines eval-final eval-dense eval-hybrid eval-screenshots
+.PHONY: build setup verify test verify-sandbox corpus-public eval-public eval-baselines eval-final eval-dense eval-hybrid eval-screenshots app
 
 build:
 	cargo build --release -p indexer-cli
+
+# Mac app: builds, signs and installs it. Quit it first, a running app would keep its old daemon.
+app:
+	@! pgrep -xq indexer-pur-app || { echo "Indexer Pur läuft noch. Bitte über das Symbol in der Menüleiste beenden."; exit 1; }
+	crates/indexer-app/macos/bundle.sh /Applications
 
 setup: build
 	./target/release/indexer-pur setup

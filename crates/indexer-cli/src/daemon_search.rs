@@ -298,7 +298,7 @@ fn modality_of(filename: &str) -> HitModality {
 const MONTHS: [&str; 12] = ["Jan", "Feb", "März", "Apr", "Mai", "Juni", "Juli", "Aug", "Sep", "Okt", "Nov", "Dez"];
 
 /// Files inside an Apple Photos library are named by UUID, which tells nobody anything: show place
-/// and capture date from the badge instead ("Ko Samui · 29. Dez 2023"). Other files keep their name.
+/// and capture date from the badge instead ("Bariloche · 14. Jan 2019"). Other files keep their name.
 pub fn display_name(hit: &SearchResultHit) -> String {
     let in_library = hit.abs_path.ancestors().any(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("photoslibrary")));
     if !in_library {
@@ -384,7 +384,7 @@ mod tests {
             })
         };
         let lib = "/x/Photos Library.photoslibrary/originals/C/C366-B8.heic";
-        assert_eq!(name(lib, "Foto · Ko Samui, Surat Thani, Thailand · 2023-12-29"), "Ko Samui · 29. Dez 2023");
+        assert_eq!(name(lib, "Foto · Bariloche, Río Negro, Argentina · 2019-01-14"), "Bariloche · 14. Jan 2019");
         assert_eq!(name(lib, "Foto · 2022-01-03"), "3. Jan 2022");
         assert_eq!(name(lib, "Foto"), "Foto");
         assert_eq!(name(lib, "Dok-Foto · 2022-03-14"), "Foto mit Text · 14. März 2022");

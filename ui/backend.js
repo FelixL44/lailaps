@@ -33,5 +33,6 @@
     loadHome: () => tauri ? tauri.core.invoke('load_home') : Promise.resolve({ pins: root.IndexerMock.examplePins(), recent: [] }),
     saveHome: home => tauri ? tauri.core.invoke('save_home', { home }) : Promise.resolve(),
     hide: () => tauri.core.invoke('hide_window'),
+    fit: height => tauri.core.invoke('fit_window', { height }),
   };
 })(typeof window !== 'undefined' ? window : globalThis);
