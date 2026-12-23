@@ -94,7 +94,7 @@ Ein schwebendes Suchfeld, das auch Laien am Familien-PC ohne Erklärung bedienen
 
 **Quelle der Wahrheit** ist der Vertrag IPC v2 in `crates/indexer-ipc` (`IpcRequest::Search { query, limit, request_id, scope, disabled_priors }`, `ListFolders`, `SearchHitDto` mit `modality`/`date`/`reasons`/`thumbnail_path`, `QueryPriorDto`, `FolderDto`) mit Fixture `ui/fixtures/ipc-v2.json` und Vertragstests auf beiden Seiten. `ui/app.js` spricht nur über `ui/backend.js` mit dem Daemon; im Browser antwortet `ui/mock.js` im selben Format. Markierung unten: ✅ = so in `ui/` bzw. im Vertrag umgesetzt, ⚠ = Lücke mit zuständigem Ticket.
 
-**Fenster (Tauri-v2-Hülle, FEL-231).** ⚠ Rahmenlos, transparent, Glas-Effekt (macOS Vibrancy, Windows Mica/Acrylic), zentriert im oberen Drittel, ~700 px breit, hell/dunkel nach System (✅ in `style.css`). Globaler Hotkey öffnet/schließt, Fokusverlust schließt, Fenster < 100 ms nach Hotkey, Binary ~10 MB, natives `WKWebView` / `WebView2`. Die Windows-Hülle (`crates/indexer-app`) liefert zuerst nur `ipc`, `open_path`, `reveal_path`; Hotkey, Glas, Schnellvorschau und Pins/Verlauf-Speicher folgen.
+**Fenster (Tauri-v2-Hülle, FEL-231).** ⚠ Rahmenlos, transparent, Glas-Effekt (macOS Vibrancy, Windows Mica/Acrylic), zentriert im oberen Drittel, ~700 px breit, hell/dunkel nach System (✅ in `style.css`). Fokusverlust schließt, Fenster < 100 ms nach Hotkey, Binary ~10 MB, natives `WKWebView` / `WebView2`. ✅ Globaler Hotkey `Alt+Leertaste` (macOS `⌥Leertaste`) holt das Fenster aus jedem Programm und räumt es wieder weg; ist er belegt, steht das im Menü „Index“. Weggeräumt heißt: macOS blendet die App aus, Windows minimiert in die Taskleiste, damit sie auch ohne Hotkey auffindbar bleibt. ⚠ Heute noch ein normales Fenster mit Rahmen: Ohne Rahmen fehlen auf Windows das Menü und der Fenstertitel mit dem Fortschritt, dafür braucht es zuerst ein Tray-Menü und eine Statusanzeige im Fenster.
 
 **Suchfeld, Ordner-Scope und Priors.**
 - ✅ Platzhalter „Suchen … (/ für Ordner)“, mit Scope „In diesem Ordner suchen …“.
@@ -117,9 +117,9 @@ Ein schwebendes Suchfeld, das auch Laien am Familien-PC ohne Erklärung bedienen
 | --- | --- |
 | `↑` `↓` (im Foto-Streifen auch `←` `→` am Feldende) | Auswahl bewegen |
 | `Enter` / Doppelklick | Öffnen |
-| `⌘/Ctrl+Enter` | Im Finder/Explorer zeigen |
+| `⌘/Ctrl+Enter` | Im Finder/Explorer zeigen; Fotos aus einer Apple-Fotos-Mediathek in der Fotos-App (FEL-238) |
 | `⌘/Ctrl+1–9` | Treffer 1–9 direkt öffnen |
-| `Leertaste` | Schnellvorschau, **nur nachdem die Auswahl bewegt wurde** (sonst tippt sie ein Leerzeichen); macOS QuickLook, Windows eigene Bild-/PDF-Vorschau. `Leertaste`/`Esc` schließt |
+| `Leertaste` | Schnellvorschau, **nur nachdem die Auswahl bewegt wurde** (sonst tippt sie ein Leerzeichen); macOS QuickLook (`qlmanage`), Windows zeigt Bilder (JPG, PNG, WebP, BMP) groß im Fenster, sonst Thumbnail bzw. Textausschnitt; eine PDF-Vorschau fehlt dort noch. Reine Cloud-Dateien werden dafür nicht heruntergeladen. `Leertaste`/`Esc` schließt |
 | `⌥P` / `Alt+P` | Anheften / lösen |
 | `⌘/Ctrl+C` (ohne Textauswahl im Feld) | Pfad kopieren |
 | `/` am Feldanfang · `Tab` · `⌫` im leeren Feld | Ordner wählen · übernehmen · Chip entfernen |
@@ -129,7 +129,7 @@ Ein schwebendes Suchfeld, das auch Laien am Familien-PC ohne Erklärung bedienen
 
 **Drag & Drop.** Treffer (Zeile oder Kachel) in andere Programme ziehen (Mail, Upload-Dialog, Explorer). ✅ Heute nur der Pfad als `text/plain`; ⚠ echtes Ziehen der Datei braucht einen nativen Drag aus der Tauri-Hülle (FEL-231).
 
-**Leeres Feld, Pins und Verlauf.** ✅ Ohne Eingabe zeigt das Fenster „Angeheftet“ und „Zuletzt geöffnet“ (nur Dateien, die über die Suche geöffnet oder gezeigt wurden, max. 5, Angeheftete nicht doppelt); gibt es beides nicht, bleibt nur das Suchfeld sichtbar. **Pins und Verlauf verändern das Ranking nicht** (Eval bleibt sauber): Ein angehefteter Treffer bekommt nur das Pin-Symbol. ⚠ Beides lebt heute nur im Speicher der WebView; es muss lokal im App-Datenordner liegen (enthält private Pfade, nie im Repo; FEL-231).
+**Leeres Feld, Pins und Verlauf.** ✅ Ohne Eingabe zeigt das Fenster „Angeheftet“ und „Zuletzt geöffnet“ (nur Dateien, die über die Suche geöffnet oder gezeigt wurden, max. 5, Angeheftete nicht doppelt); gibt es beides nicht, bleibt nur das Suchfeld sichtbar. **Pins und Verlauf verändern das Ranking nicht** (Eval bleibt sauber): Ein angehefteter Treffer bekommt nur das Pin-Symbol. ✅ Beides liegt verschlüsselt in `.indexer/home.json` (gleicher Schlüssel wie der Index). Die App speichert nur Pfade, die der Daemon als Treffer geliefert hat, und überschreibt die Datei nicht, wenn sie sich nicht lesen ließ.
 
 **Leer- und Fehlerzustände.**
 - ✅ Daemon nicht erreichbar: „Der Suchdienst antwortet nicht. Läuft indexer-pur?“

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-save-home"
+description = "Enables the save_home command without any pre-configured scope."
+commands.allow = ["save_home"]
+
+[[permission]]
+identifier = "deny-save-home"
+description = "Denies the save_home command without any pre-configured scope."
+commands.deny = ["save_home"]

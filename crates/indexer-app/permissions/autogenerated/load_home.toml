@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-load-home"
+description = "Enables the load_home command without any pre-configured scope."
+commands.allow = ["load_home"]
+
+[[permission]]
+identifier = "deny-load-home"
+description = "Denies the load_home command without any pre-configured scope."
+commands.deny = ["load_home"]

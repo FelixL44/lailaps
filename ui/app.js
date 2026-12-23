@@ -26,7 +26,7 @@
   const S = {
     scopes: [], disabled: new Set(), sel: 0, nav: [], userNav: false, last: null, error: null,
     reqId: 0, folderSeq: 0, sugg: [],
-    pins: new Map((B.isMock ? window.IndexerMock.examplePins() : []).map(h => [h.abs_path, h])), recent: [],
+    pins: new Map(), recent: [], homeLoaded: false,
   };
   const scopePaths = () => S.scopes.flatMap(sc => sc.paths);
 
@@ -144,7 +144,8 @@
       ${h.reasons.length ? `<div class="lbl">Gefunden über</div><div class="why">${h.reasons.map(r => `<span>${esc(r.label)}</span>`).join('')}</div>` : ''}
       <div class="lbl">Ort</div><div class="path">${esc(pretty(parentOf(h.abs_path)))}/</div>`;
   }
-  const footKeys = `<span class="keys"><span><kbd>↵</kbd>öffnen</span><span><kbd>${CMD}1–9</kbd>direkt öffnen</span><span><kbd>${ALT}P</kbd>anheften</span><span><kbd>␣</kbd>Vorschau</span></span>`;
+  const revealLabel = h => !MAC ? 'im Explorer zeigen' : /\.photoslibrary\//.test(h.abs_path) ? 'in Fotos zeigen' : 'im Finder zeigen';
+  const footKeys = () => `<span class="keys"><span><kbd>↵</kbd>öffnen</span>${S.nav[S.sel] ? `<span><kbd>${CMD}↵</kbd>${revealLabel(S.nav[S.sel])}</span>` : ''}<span><kbd>${ALT}P</kbd>anheften</span><span><kbd>␣</kbd>Vorschau</span></span>`;
 
   function announce() {
     const on = body.hidden ? null : body.querySelector('[aria-selected="true"]');
@@ -177,7 +178,7 @@
     return `<div class="cols"><div class="list" role="listbox" aria-label="Treffer">`
       + (pinned.length ? `<div class="sec">Angeheftet</div>` + pinned.map((h, i) => rowHtml(h, i, [])).join('') : '')
       + (recent.length ? `<div class="sec">Zuletzt geöffnet</div>` + recent.map((h, j) => rowHtml(h, pinned.length + j, [])).join('') : '')
-      + `</div><aside class="peek">${peek(S.nav[S.sel], [])}</aside></div><div class="foot"><span>Tippen zum Suchen, <kbd>/</kbd> für Ordner</span>${footKeys}</div>`;
+      + `</div><aside class="peek">${peek(S.nav[S.sel], [])}</aside></div><div class="foot"><span>Tippen zum Suchen, <kbd>/</kbd> für Ordner</span>${footKeys()}</div>`;
   }
 
   function render() {
@@ -227,7 +228,7 @@
       html += docs.map((h, j) => rowHtml(h, strip.length + j, words)).join('');
       html += `</div><aside class="peek">${peek(S.nav[S.sel], words)}</aside></div>`;
     }
-    return html + `<div class="foot"><span class="stage">${hits.length} Treffer · ${resp.latency_ms} ms</span>${footKeys}</div>`;
+    return html + `<div class="foot"><span class="stage">${hits.length} Treffer · ${resp.latency_ms} ms</span>${footKeys()}</div>`;
   }
 
   function bind() {
@@ -249,27 +250,46 @@
     const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg; document.body.appendChild(t);
     setTimeout(() => t.remove(), 2200);
   }
+  // Not saved before the stored list has been read, so a failed read can never overwrite it.
+  function saveHome() {
+    if (!S.homeLoaded) return;
+    B.saveHome({ pins: [...S.pins.values()], recent: S.recent }).catch(() => toast('Angeheftete und Verlauf wurden nicht gespeichert.'));
+  }
+  function loadHome() {
+    B.loadHome().then(home => {
+      S.pins = new Map([...home.pins.map(h => [h.abs_path, h]), ...S.pins]);
+      S.recent = [...S.recent, ...home.recent.filter(h => !S.recent.some(r => r.abs_path === h.abs_path))].slice(0, 5);
+      S.homeLoaded = true;
+      render();
+    }, () => toast('Angeheftete und Verlauf konnten nicht geladen werden.'));
+  }
   function act(kind) {
     const h = S.nav[S.sel]; if (!h) return;
     if (kind === 'open' || kind === 'reveal') {
       S.recent = [h, ...S.recent.filter(r => r.abs_path !== h.abs_path)].slice(0, 5);
       (kind === 'open' ? B.open : B.reveal)(h.abs_path).then(
         () => { if (B.isMock) toast((kind === 'open' ? 'Würde öffnen: ' : 'Würde im Ordner zeigen: ') + h.filename); },
-        () => toast('Konnte ' + h.filename + ' nicht öffnen. Wurde die Datei verschoben?'));
+        err => toast(/^Fotos darf/.test(err) ? err : 'Konnte ' + h.filename + ' nicht öffnen. Wurde die Datei verschoben?'));
+      saveHome();
     }
     if (kind === 'copy') {
       try { navigator.clipboard.writeText(h.abs_path).then(() => toast('Pfad kopiert'), () => toast(h.abs_path)); } catch (e) { toast(h.abs_path); }
     }
     if (kind === 'pin') {
       const had = S.pins.delete(h.abs_path); if (!had) S.pins.set(h.abs_path, h);
-      toast((had ? 'Losgelöst: ' : 'Angeheftet: ') + h.filename); render();
+      toast((had ? 'Losgelöst: ' : 'Angeheftet: ') + h.filename); saveHome(); render();
     }
   }
   function quickLook() {
     const h = S.nav[S.sel]; if (!h) return;
+    B.preview(h.abs_path).then(url => { if (B.isMock || !MAC) showPreview(h, url); },
+      err => toast(/^Die Datei liegt/.test(err) ? err : 'Keine Vorschau für ' + h.filename + '. Wurde die Datei verschoben?'));
+  }
+  function showPreview(h, url) {
+    if (qlOpen()) return;
     const ql = document.createElement('div'); ql.className = 'ql';
     ql.innerHTML = `<div class="card" role="dialog" aria-label="Vorschau"><header>${esc(h.filename)}<span>Leertaste oder Esc schließt</span></header><div class="content">${
-      h.modality === 'photo' && h.thumbnail_path ? `<img src="${thumb(h)}" alt="">`
+      url || (h.modality === 'photo' && h.thumbnail_path) ? `<img src="${url || thumb(h)}" alt="">`
         : `<div class="page"><div class="ln" style="width:40%"></div><p>${esc(h.snippet || '')}</p><div class="ln"></div><div class="ln" style="width:85%"></div><div class="ln" style="width:70%"></div></div>`
     }</div></div>`;
     ql.onclick = e => { if (e.target === ql) ql.remove(); };
@@ -277,6 +297,7 @@
   }
   const qlOpen = () => document.querySelector('.ql');
   function setOpen(open) {
+    if (!open && !B.isMock) return B.hide();
     panel.classList.toggle('closed', !open); $('reopen').hidden = open;
     if (open) setTimeout(() => q.focus(), 30);
   }
@@ -324,7 +345,9 @@
     q.value = '/Fotos Hund im Schnee'; onInput();
   } else {
     document.body.classList.add('app');
+    window.addEventListener('focus', () => { q.focus(); q.select(); }); // the hotkey: type over the last search
     render();
   }
+  loadHome();
   q.focus();
 })();
