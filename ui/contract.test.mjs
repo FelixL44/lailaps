@@ -15,7 +15,6 @@ const fxReq = byType(fixture.requests), fxResp = byType(fixture.responses);
 
 // Mirrors the serde enums in crates/indexer-ipc/src/lib.rs.
 const ENUMS = {
-  stage: ['fast', 'refined'],
   modality: ['photo', 'pdf', 'document', 'spreadsheet', 'slides', 'other'],
   kind: ['filename', 'folder', 'text', 'ocr', 'image_content', 'place', 'date', 'modality', 'provenance'],
 };
@@ -36,7 +35,7 @@ function sameShape(expected, actual, path = '$') {
   }
 }
 
-const searchReq = backend.requests.search({ query: 'Hund im Schnee', requestId: 1, rerank: true, scope: ['/Users/familie/Bilder/Fotos'], disabledPriors: [] });
+const searchReq = backend.requests.search({ query: 'Hund im Schnee', requestId: 1, scope: ['/Users/familie/Bilder/Fotos'], disabledPriors: [] });
 sameShape(fxReq.search, searchReq);
 sameShape(fxReq.list_folders, backend.requests.listFolders('Fotos'));
 
@@ -49,11 +48,11 @@ sameShape(fxResp.search_results, results);
 assert.ok(results.hits.every(h => h.abs_path.startsWith('/Users/familie/Bilder/Fotos/')), 'scope leaked');
 
 // no query, only a folder: its newest files first
-const newest = mock.handle(backend.requests.search({ query: '', requestId: 3, rerank: false, scope: ['/Users/familie/Bilder/Fotos'], disabledPriors: [] })).hits;
+const newest = mock.handle(backend.requests.search({ query: '', requestId: 3, scope: ['/Users/familie/Bilder/Fotos'], disabledPriors: [] })).hits;
 assert.ok(newest.length > 1 && newest.every((h, i) => !i || newest[i - 1].date >= h.date), 'newest first');
 
 // priors are reported and can be switched off
-const summer = mock.handle(backend.requests.search({ query: 'Fotos letzten Sommer', requestId: 2, rerank: false, scope: [], disabledPriors: [] }));
+const summer = mock.handle(backend.requests.search({ query: 'Fotos letzten Sommer', requestId: 2, scope: [], disabledPriors: [] }));
 assert.deepEqual(summer.priors.map(p => p.key), ['kind:photo', 'season:summer:2026']);
 assert.equal(summer.hits[0].date.slice(0, 7) >= '2026-06', true, 'summer 2026 photo should rank first');
 

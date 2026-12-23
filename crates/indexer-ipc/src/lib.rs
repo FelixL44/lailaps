@@ -30,9 +30,6 @@ pub enum IpcRequest {
         /// Echoed in the answer so the UI can drop answers to queries the user has already typed past.
         #[serde(default)]
         request_id: u64,
-        /// `false`: instant stage without the S6 reranker; `true`: refined stage after a typing pause.
-        #[serde(default)]
-        rerank: bool,
         /// Absolute folder paths (subfolders included). A hard filter, unlike the soft time/type priors.
         /// With an empty `query`, the answer is the newest files in these folders.
         #[serde(default)]
@@ -44,14 +41,6 @@ pub enum IpcRequest {
     /// Indexed folders for the `/` picker. `prefix` matches the last path segments (`Fotos/20` → `…/Fotos/2019`).
     ListFolders { prefix: String, limit: usize },
     Shutdown,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SearchStage {
-    #[default]
-    Fast,
-    Refined,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,7 +135,6 @@ pub enum IpcResponse {
     Status { status: Box<DaemonStatus> },
     SearchResults {
         request_id: u64,
-        stage: SearchStage,
         hits: Vec<SearchHitDto>,
         latency_ms: f64,
         priors: Vec<QueryPriorDto>,
@@ -200,8 +188,8 @@ pub async fn send_request(endpoint: &str, request: &IpcRequest) -> Result<IpcRes
         use std::os::windows::io::AsRawHandle;
         use tokio::net::windows::named_pipe::ClientOptions;
         const ERROR_PIPE_BUSY: i32 = 231;
-        // Busy = the server has not opened its next pipe instance yet; the UI's `fast` and
-        // `refined` requests arrive almost together.
+        // Busy = the server has not opened its next pipe instance yet; while the user types, the
+        // UI's requests arrive almost together.
         let mut retries = 50;
         let mut client = loop {
             match ClientOptions::new().open(endpoint) {
@@ -418,7 +406,7 @@ mod tests {
         let pong = send_request(&endpoint, &IpcRequest::Ping).await.unwrap();
         assert!(matches!(pong, IpcResponse::Pong));
 
-        // The UI sends `fast` and `refined` together; on Windows a second client can hit a busy pipe.
+        // Requests overlap while the user types; on Windows a second client can hit a busy pipe.
         let ping = || send_request(&endpoint, &IpcRequest::Ping);
         let (a, b, c, d) = tokio::join!(ping(), ping(), ping(), ping());
         for r in [a, b, c, d] {

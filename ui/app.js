@@ -24,39 +24,27 @@
   const $ = id => document.getElementById(id);
   const q = $('q'), body = $('body'), field = $('field'), panel = $('panel');
   const S = {
-    scopes: [], disabled: new Set(), sel: 0, nav: [], userNav: false, last: null, refining: false, error: null,
-    reqId: 0, refineTimer: null, folderSeq: 0, sugg: [],
+    scopes: [], disabled: new Set(), sel: 0, nav: [], userNav: false, last: null, error: null,
+    reqId: 0, folderSeq: 0, sugg: [],
     pins: new Map((B.isMock ? window.IndexerMock.examplePins() : []).map(h => [h.abs_path, h])), recent: [],
   };
   const scopePaths = () => S.scopes.flatMap(sc => sc.paths);
 
   /* ---------- talking to the daemon ---------- */
   function update(keepSel) {
-    clearTimeout(S.refineTimer); S.refining = false; S.error = null;
+    S.error = null;
     if (!keepSel) { S.sel = 0; S.userNav = false; }
     if (isFolderMode()) return refreshFolders(q.value.slice(1));
     const raw = q.value;
     if (!raw.trim() && !S.scopes.length) { S.last = null; return render(); }
     const id = ++S.reqId;
-    const opts = { query: raw, requestId: id, rerank: false, scope: scopePaths(), disabledPriors: [...S.disabled] };
-    B.search(opts).then(resp => {
+    B.search({ query: raw, requestId: id, scope: scopePaths(), disabledPriors: [...S.disabled] }).then(resp => {
       if (resp.type === 'error') return fail(resp.message, id);
-      // drop answers to older input, and a late instant answer after the refined one
-      if (id !== S.reqId || (S.last && S.last.request_id === id && S.last.stage === 'refined')) return;
+      if (id !== S.reqId) return; // an answer to older input
       S.last = resp; render();
     }, () => fail('Der Suchdienst antwortet nicht. Läuft indexer-pur?', id));
-    if (raw.trim().split(/\s+/).length > 1) {
-      S.refining = true;
-      S.refineTimer = setTimeout(() => B.search({ ...opts, rerank: true }).then(resp => {
-        if (id !== S.reqId) return;
-        S.refining = false;
-        if (resp.type === 'error') return render();
-        if (!S.userNav) S.last = resp; // never reorder under a selection the user moved to
-        render();
-      }, () => { S.refining = false; render(); }), 260);
-    }
   }
-  function fail(message, id) { if (id !== S.reqId) return; S.error = message; S.refining = false; render(); }
+  function fail(message, id) { if (id !== S.reqId) return; S.error = message; render(); }
 
   function refreshFolders(seg) {
     const seq = ++S.folderSeq;
@@ -239,9 +227,7 @@
       html += docs.map((h, j) => rowHtml(h, strip.length + j, words)).join('');
       html += `</div><aside class="peek">${peek(S.nav[S.sel], words)}</aside></div>`;
     }
-    const stage = S.refining ? `<span class="dot wait"></span>sofort · ${resp.latency_ms} ms`
-      : resp.stage === 'refined' ? `<span class="dot done"></span>verfeinert · ${resp.latency_ms} ms` : `<span class="dot"></span>${resp.latency_ms} ms`;
-    return html + `<div class="foot"><span class="stage">${hits.length} Treffer · ${stage}</span>${footKeys}</div>`;
+    return html + `<div class="foot"><span class="stage">${hits.length} Treffer · ${resp.latency_ms} ms</span>${footKeys}</div>`;
   }
 
   function bind() {

@@ -193,18 +193,16 @@ impl DocMeta {
     }
 }
 
-/// Per-query switches of the live daemon: the UI's instant/refined stages and its removable prior chips.
+/// Per-query switches of the live daemon: the removable prior chips of the UI.
 #[derive(Debug, Clone, Copy)]
 pub struct SearchOpts {
-    /// `false` skips the `S6` cross-encoder even in rerank mode (the UI's instant stage).
-    pub rerank: bool,
     pub modality_prior: bool,
     pub time_prior: bool,
 }
 
 impl Default for SearchOpts {
     fn default() -> Self {
-        Self { rerank: true, modality_prior: true, time_prior: true }
+        Self { modality_prior: true, time_prior: true }
     }
 }
 
@@ -478,10 +476,6 @@ impl HybridIndex {
         anyhow::ensure!(new.dense.stage_id() == self.dense.stage_id(), "index was built with another text model");
         new.dense.adopt_embedder(&mut self.dense);
         new.siglip = std::mem::take(&mut self.siglip);
-        new.reranker = self.reranker.take();
-        if new.reranker.is_some() {
-            new.mode = self.mode;
-        }
         *self = new;
         Ok(())
     }
@@ -702,7 +696,7 @@ impl HybridIndex {
     ) -> Result<Vec<DetailedHit>> {
         let scope = (!scope.is_empty()).then(|| self.folders.resolve(scope));
         let (mut ranked, parts) = self.first_stage(query, opts, scope.as_ref())?;
-        if let (true, HybridMode::Rerank { depth, routed }) = (opts.rerank, self.mode) {
+        if let HybridMode::Rerank { depth, routed } = self.mode {
             let tau = self.calibration.as_ref().and_then(|c| c.router_margin);
             let margin = top_margin(&ranked);
             if routed && tau.is_some_and(|t| margin >= t) {
@@ -1247,7 +1241,7 @@ mod tests {
         assert_eq!(names(&reopened)[0], "miete.txt");
 
         let fast = reopened
-            .search_detailed("Mietvertrag Lissabon", 1, SearchOpts { rerank: false, ..SearchOpts::default() }, &[])
+            .search_detailed("Mietvertrag Lissabon", 1, SearchOpts::default(), &[])
             .unwrap();
         assert_eq!(fast[0].hit.filename, "miete.txt");
         assert!(fast[0].keyword, "BM25 matched 'Mietvertrag' literally, so the hit must say so");
@@ -1359,7 +1353,7 @@ mod tests {
         .unwrap();
         idx.calibration = Some(Calibration::public_default());
         let klein = std::fs::canonicalize(&klein).unwrap();
-        let opts = SearchOpts { rerank: false, ..SearchOpts::default() };
+        let opts = SearchOpts::default();
 
         let hits = idx.search_detailed("Apfelkuchen backen", 10, opts, std::slice::from_ref(&klein)).unwrap();
         assert!(!hits.is_empty());

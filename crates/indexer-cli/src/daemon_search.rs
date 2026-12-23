@@ -9,13 +9,11 @@ use std::time::Instant;
 use base64::Engine as _;
 use indexer_core::IndexKey;
 use indexer_ingest::{DetailedHit, HybridIndex, SearchOpts};
-use indexer_ipc::{FolderDto, HitModality, HitReasonDto, IpcResponse, QueryPriorDto, ReasonKind, SearchHitDto, SearchStage};
+use indexer_ipc::{FolderDto, HitModality, HitReasonDto, IpcResponse, QueryPriorDto, ReasonKind, SearchHitDto};
 use indexer_search::priors::{QueryModality, Season, TimeHint};
 use indexer_search::SearchResultHit;
 use tokio::sync::oneshot;
 
-/// Cross-encoder depth of the refined stage; same as `indexer-pur search --rerank auto`.
-const RERANK_DEPTH: usize = 5;
 /// Upper bound on `limit` from the socket; the UI asks for 14 hits and 20–50 folders.
 const MAX_LIMIT: usize = 100;
 /// Edge of the square JPEG thumbnails (photo strip + preview column).
@@ -28,7 +26,6 @@ pub struct SearchJob {
     pub query: String,
     pub limit: usize,
     pub request_id: u64,
-    pub rerank: bool,
     pub scope: Vec<String>,
     pub disabled_priors: Vec<String>,
     pub reply: oneshot::Sender<IpcResponse>,
@@ -54,9 +51,9 @@ pub fn spawn_search_worker(index_dir: PathBuf, workspace_root: PathBuf, key: Ind
     let thumbs = Thumbs::spawn(index_dir.join("thumbs"), Arc::clone(&key));
     std::thread::spawn(move || {
         let t = Instant::now();
-        let mut loaded = open_warm(&index_dir, &workspace_root, &key);
+        let mut loaded = HybridIndex::open(&index_dir, &workspace_root, &key);
         match &loaded {
-            Ok((_, rerank)) => tracing::info!(rerank, "search index warm in {} ms", t.elapsed().as_millis()),
+            Ok(_) => tracing::info!("search index warm in {} ms", t.elapsed().as_millis()),
             Err(e) => tracing::warn!("search unavailable: {e:#}"),
         }
         let mut offline: Vec<PathBuf> = Vec::new();
@@ -81,18 +78,18 @@ pub fn spawn_search_worker(index_dir: PathBuf, workspace_root: PathBuf, key: Ind
                     Job::Reload => {
                         let t = Instant::now();
                         match &mut loaded {
-                            Ok((idx, _)) => match idx.reload(&index_dir, &key) {
+                            Ok(idx) => match idx.reload(&index_dir, &key) {
                                 Ok(()) => tracing::info!("index reloaded in {} ms", t.elapsed().as_millis()),
                                 Err(e) => tracing::warn!("keeping the loaded index: {e:#}"),
                             },
                             // No index at start: the first build has just finished.
-                            Err(_) => loaded = open_warm(&index_dir, &workspace_root, &key),
+                            Err(_) => loaded = HybridIndex::open(&index_dir, &workspace_root, &key),
                         }
                         continue;
                     }
                     Job::Folders { prefix, limit, reply } => {
                         let resp = match &loaded {
-                            Ok((idx, _)) => IpcResponse::Folders {
+                            Ok(idx) => IpcResponse::Folders {
                                 folders: idx
                                     .list_folders(&prefix, limit.clamp(1, MAX_LIMIT))
                                     .into_iter()
@@ -109,7 +106,7 @@ pub fn spawn_search_worker(index_dir: PathBuf, workspace_root: PathBuf, key: Ind
                     error("superseded by a newer search")
                 } else {
                     match &loaded {
-                        Ok((idx, rerank_ok)) => answer(idx, *rerank_ok, &job, Some(&thumbs), &offline),
+                        Ok(idx) => answer(idx, &job, Some(&thumbs), &offline),
                         Err(e) => error(&format!("Kein Suchindex verfügbar: {e:#}")),
                     }
                 };
@@ -118,21 +115,6 @@ pub fn spawn_search_worker(index_dir: PathBuf, workspace_root: PathBuf, key: Ind
         }
     });
     tx
-}
-
-/// Opens the persisted index and switches on the routed `S6` reranker when the index supports it.
-fn open_warm(index_dir: &Path, workspace_root: &Path, key: &IndexKey) -> anyhow::Result<(HybridIndex, bool)> {
-    let mut idx = HybridIndex::open(index_dir, workspace_root, key)?;
-    let rerank = match idx.enable_rerank(workspace_root, RERANK_DEPTH, true) {
-        Ok(()) => true,
-        Err(e) => {
-            tracing::warn!("refined stage off, instant stage only: {e:#}");
-            // enable_rerank may have switched the mode before failing to load the model
-            idx = HybridIndex::open(index_dir, workspace_root, key)?;
-            false
-        }
-    };
-    Ok((idx, rerank))
 }
 
 /// `0` is "no id" (e.g. a scripted client) and is never skipped.
@@ -207,23 +189,21 @@ impl Thumbs {
 
 fn answer(
     idx: &HybridIndex,
-    rerank_ok: bool,
     job: &SearchJob,
     thumbs: Option<&Thumbs>,
     offline: &[PathBuf],
 ) -> IpcResponse {
     let to_dto = |(i, d): (usize, DetailedHit)| hit_dto(d, thumbs.filter(|_| i < MAX_THUMBS), offline);
     let off = |prefix: &str| job.disabled_priors.iter().any(|k| k.starts_with(prefix));
-    let opts = SearchOpts { rerank: job.rerank && rerank_ok, modality_prior: !off("kind:"), time_prior: !off("time") };
+    let opts = SearchOpts { modality_prior: !off("kind:"), time_prior: !off("time") };
     let limit = job.limit.clamp(1, MAX_LIMIT);
     let scope: Vec<PathBuf> = job.scope.iter().map(PathBuf::from).collect();
     let t = Instant::now();
     if job.query.trim().is_empty() {
-        // A chosen folder without a query lists its newest files (PLAN §3.4); nothing to refine.
+        // A chosen folder without a query lists its newest files (PLAN §3.4).
         let newest = if scope.is_empty() { Vec::new() } else { idx.newest(limit, &scope) };
         return IpcResponse::SearchResults {
             request_id: job.request_id,
-            stage: SearchStage::Fast,
             hits: newest.into_iter().enumerate().map(to_dto).collect(),
             latency_ms: (t.elapsed().as_secs_f64() * 10_000.0).round() / 10.0,
             priors: Vec::new(),
@@ -236,7 +216,6 @@ fn answer(
     let (modality, time) = idx.query_priors(&job.query);
     IpcResponse::SearchResults {
         request_id: job.request_id,
-        stage: if opts.rerank { SearchStage::Refined } else { SearchStage::Fast },
         hits,
         latency_ms: (t.elapsed().as_secs_f64() * 10_000.0).round() / 10.0,
         priors: prior_chips(modality, time),
@@ -417,7 +396,7 @@ mod tests {
     #[test]
     fn only_overtaken_ids_are_skipped() {
         assert!(is_superseded(3, 4));
-        assert!(!is_superseded(4, 4), "fast and refined stage of the newest query both run");
+        assert!(!is_superseded(4, 4), "the newest query runs");
         assert!(!is_superseded(0, 9), "id 0 means no id");
     }
 

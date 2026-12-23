@@ -71,7 +71,7 @@
     ['text', 1.7, 'text', it => it.page ? (it.kind === 'slides' ? 'Folie ' : 'Text S. ') + it.page : 'Text'], ['place', 2, 'place', it => 'Ort ' + it.place],
     ['folder', 0.8, 'folder', () => 'Ordner']];
 
-  function score(it, terms, priors, disabled, rerank) {
+  function score(it, terms, priors, disabled) {
     let s = 0, hit = 0; const reasons = new Map();
     for (const t of terms) {
       let best = 0, bestReason = null;
@@ -91,8 +91,8 @@
       const dateHit = p.months ? p.months.includes(m) && (!p.year || p.year === y) : p.year === y;
       if (!p.kind && dateHit) { s += 1.4; reasons.set('Datum', { kind: 'date', label: 'Datum ' + fmtDate(it.date) }); }
     }
-    // stand-in for the cross-encoder: reward hits that cover the whole query
-    if (rerank && terms.length > 1) s += (hit / terms.length) ** 2 * 2.5;
+    if (terms.length > 1) // reward hits that cover the whole query
+      s += (hit / terms.length) ** 2 * 2.5;
     return { s: s + y / 1e5, reasons: [...reasons.values()] };
   }
 
@@ -111,14 +111,14 @@
     const hits = [];
     for (const it of ITEMS) {
       if (!inScope(it, req.scope)) continue;
-      const r = score(it, terms, priors, req.disabled_priors, req.rerank);
+      const r = score(it, terms, priors, req.disabled_priors);
       if (r) hits.push(toHit(it, r));
     }
     if (req.query.trim()) hits.sort((a, b) => b.score - a.score);
     else hits.sort((a, b) => b.date.localeCompare(a.date));
-    const fake = (req.rerank ? 70 : 12) + Math.random() * 22; // what the real stages cost, not this toy
+    const fake = 60 + Math.random() * 22; // what the real search costs, not this toy
     return {
-      type: 'search_results', request_id: req.request_id, stage: req.rerank ? 'refined' : 'fast',
+      type: 'search_results', request_id: req.request_id,
       hits: hits.slice(0, req.limit), latency_ms: Math.round((performance.now() - t0 + fake) * 10) / 10,
       priors: priors.map(p => ({ key: p.key, label: p.label })),
     };

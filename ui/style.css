@@ -147,10 +147,6 @@ mark { background: var(--mark); color: inherit; border-radius: 3px; padding: 0 1
 .foot kbd { font: 600 10.5px/1 var(--font); background: var(--chip); color: var(--chip-fg); border-radius: 4px; padding: 2px 5px; margin-right: 3px; }
 .keys { display: flex; gap: 12px; flex-wrap: wrap; }
 .stage { display: inline-flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
-.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); }
-.dot.wait { background: #e0a530; animation: pulse 0.8s ease-in-out infinite; }
-.dot.done { background: #35a66b; }
-@keyframes pulse { 50% { opacity: .35; } }
 
 .helper { width: min(700px, 100%); background: var(--helper); color: var(--helper-fg); border-radius: 14px; padding: 14px 18px; font-size: 13px; line-height: 1.5;
   -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); display: grid; gap: 10px; }
@@ -178,7 +174,7 @@ mark { background: var(--mark); color: inherit; border-radius: 3px; padding: 0 1
   #q { font-size: 19px; }
   .keys { display: none; }
 }
-@media (prefers-reduced-motion: reduce) { .panel { transition: none; } .dot.wait { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .panel { transition: none; } }
 body.app { background: transparent; }
 body.app .desk { padding-block: 0; }
 .muted { color: var(--muted); }

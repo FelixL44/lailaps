@@ -72,7 +72,8 @@ enum Commands {
         /// Open hit N (1-based) of QUERY with the default app.
         #[arg(long)]
         open: Option<usize>,
-        /// `S6` cross-encoder over the top 5: `auto` = only when the first stage is unsure.
+        /// `S6` cross-encoder over the top 5, for comparisons (needs `setup --ceiling`):
+        /// `auto` = only when the first stage is unsure.
         #[arg(long, value_enum, default_value_t = RerankArg::Off)]
         rerank: RerankArg,
     },
@@ -81,7 +82,7 @@ enum Commands {
         /// Run strictly offline and verify already-downloaded artifacts against SHA-256 pins.
         #[arg(long)]
         verify_only: bool,
-        /// Also fetch the eval-only models (`S1` bge-m3, `S7` ceiling Qwen3-Embedding-4B; ~4.9 GB).
+        /// Also fetch the eval-only models (`S1` bge-m3, `S6` reranker, `S7` Qwen3-Embedding-4B; ~5.6 GB).
         #[arg(long)]
         ceiling: bool,
     },
@@ -499,9 +500,9 @@ async fn run_daemon(
                         }),
                     }
                 }
-                IpcRequest::Search { query, limit, request_id, rerank, scope, disabled_priors } => {
+                IpcRequest::Search { query, limit, request_id, scope, disabled_priors } => {
                     let (reply, answer) = tokio::sync::oneshot::channel();
-                    let job = daemon_search::SearchJob { query, limit, request_id, rerank, scope, disabled_priors, reply };
+                    let job = daemon_search::SearchJob { query, limit, request_id, scope, disabled_priors, reply };
                     if search_jobs.send(daemon_search::Job::Search(job)).is_err() {
                         return IpcResponse::Error { message: "search worker stopped".into() };
                     }
@@ -1119,9 +1120,9 @@ async fn run_search_cmd(
 ) -> Result<()> {
     verify_offline_env()?;
     let t = std::time::Instant::now();
-    // A running daemon answers warm (~75 ms) instead of loading index + models per call. Its
-    // refined stage is the routed reranker, so `always` stays in-process.
-    let daemon = rerank != RerankArg::Always
+    // A running daemon answers warm (~75 ms) instead of loading index + models per call. It
+    // has no reranker (FEL-242), so `--rerank` stays in-process.
+    let daemon = rerank == RerankArg::Off
         && matches!(send_request(&paths.ipc_endpoint, &IpcRequest::Ping).await, Ok(IpcResponse::Pong));
     let local = if daemon {
         None
@@ -1135,7 +1136,7 @@ async fn run_search_cmd(
     let load_ms = t.elapsed().as_millis();
 
     if let Some(q) = query {
-        let hits = search_and_print(paths, local.as_ref(), &q, top, rerank).await?;
+        let hits = search_and_print(paths, local.as_ref(), &q, top).await?;
         if let Some(n) = open {
             open_with_default_app(hits.get(n.wrapping_sub(1)).context("--open: no such hit")?)?;
         }
@@ -1164,7 +1165,7 @@ async fn run_search_cmd(
                         None => println!("no hit #{n}"),
                     }
                 } else {
-                    last = search_and_print(paths, local.as_ref(), input, top, rerank).await?;
+                    last = search_and_print(paths, local.as_ref(), input, top).await?;
                 }
             }
         }
@@ -1179,7 +1180,6 @@ async fn search_and_print(
     local: Option<&HybridIndex>,
     q: &str,
     top: usize,
-    rerank: RerankArg,
 ) -> Result<Vec<PathBuf>> {
     let t = std::time::Instant::now();
     let hits: Vec<(PathBuf, String, String, Option<String>)> = match local {
@@ -1193,7 +1193,6 @@ async fn search_and_print(
                 query: q.to_string(),
                 limit: top,
                 request_id: 0,
-                rerank: rerank == RerankArg::Auto,
                 scope: Vec::new(),
                 disabled_priors: Vec::new(),
             };

@@ -36,7 +36,6 @@ pub struct ArtifactSpec {
 /// - Photo search query tower: `siglip2-text-int8` (~270 MB)
 /// - Photo indexing tower (Pass 2 only): `siglip2-vision-fp16` (~177 MB)
 /// - Text embedding: `Qwen3-Embedding-0.6B-Q8_0.gguf` (~610 MB)
-/// - Cross-encoder reranker: `qwen3-reranker-0.6b-q8_0.gguf` (~610 MB, mmap-backed)
 /// - Offline EXIF reverse geocoder: `cities15000_enriched.tsv` (34,298 cities, ~3.45 MB)
 pub const PINNED_ARTIFACTS: &[ArtifactSpec] = &[
     ArtifactSpec {
@@ -117,16 +116,6 @@ pub const PINNED_ARTIFACTS: &[ArtifactSpec] = &[
         expected_sha256: "06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439",
         source: ArtifactSource::RemoteHttps {
             url: "https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/370f27d7550e0def9b39c1f16d3fbaa13aa67728/Qwen3-Embedding-0.6B-Q8_0.gguf",
-        },
-    },
-    ArtifactSpec {
-        id: "qwen3-reranker-0.6b-q8_0",
-        group: "qwen3-reranker",
-        target_rel_path: "models/qwen3-reranker/qwen3-reranker-0.6b-q8_0.gguf",
-        expected_size_bytes: 639_153_184,
-        expected_sha256: "22c9979ce4fbcdc5acdc310c6641c32797eff1aa980b8f7a2db8a8ea23429a48",
-        source: ArtifactSource::RemoteHttps {
-            url: "https://huggingface.co/ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF/resolve/a02f48bb4f057028298c21fa033da2b30d7742d5/qwen3-reranker-0.6b-q8_0.gguf",
         },
     },
     ArtifactSpec {
@@ -224,9 +213,20 @@ pub fn verify_single_artifact(root_dir: &Path, spec: &ArtifactSpec) -> Result<Ar
     })
 }
 
-/// Opt-in eval-only models (`setup --ceiling`): `S7` ceiling and the `S1` baseline. Never part of
+/// Opt-in eval-only models (`setup --ceiling`): `S6` reranker (no gain, FEL-242), `S7` ceiling and
+/// the `S1` baseline. Never part of
 /// the default install or of `verify_all_artifacts`, because the product never loads them.
 pub const CEILING_ARTIFACTS: &[ArtifactSpec] = &[
+    ArtifactSpec {
+        id: "qwen3-reranker-0.6b-q8_0",
+        group: "qwen3-reranker",
+        target_rel_path: "models/qwen3-reranker/qwen3-reranker-0.6b-q8_0.gguf",
+        expected_size_bytes: 639_153_184,
+        expected_sha256: "22c9979ce4fbcdc5acdc310c6641c32797eff1aa980b8f7a2db8a8ea23429a48",
+        source: ArtifactSource::RemoteHttps {
+            url: "https://huggingface.co/ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF/resolve/a02f48bb4f057028298c21fa033da2b30d7742d5/qwen3-reranker-0.6b-q8_0.gguf",
+        },
+    },
     ArtifactSpec {
         id: "bge-m3-q8_0",
         group: "bge-m3",
@@ -331,7 +331,7 @@ mod tests {
 
     #[test]
     fn manifest_entries_have_valid_64_char_sha256_pins() {
-        assert_eq!(PINNED_ARTIFACTS.len(), 10);
+        assert_eq!(PINNED_ARTIFACTS.len(), 9);
         for spec in PINNED_ARTIFACTS.iter().chain(CEILING_ARTIFACTS) {
             assert_eq!(spec.expected_sha256.len(), 64, "bad sha for {}", spec.id);
             assert!(

@@ -5,8 +5,8 @@
   const tauri = root.__TAURI__;
 
   const requests = {
-    search: ({ query, requestId, rerank, scope, disabledPriors, limit = 14 }) =>
-      ({ type: 'search', query, limit, request_id: requestId, rerank, scope, disabled_priors: disabledPriors }),
+    search: ({ query, requestId, scope, disabledPriors, limit = 14 }) =>
+      ({ type: 'search', query, limit, request_id: requestId, scope, disabled_priors: disabledPriors }),
     listFolders: (prefix, limit = 20) => ({ type: 'list_folders', prefix, limit }),
   };
 
