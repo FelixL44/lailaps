@@ -79,7 +79,7 @@ jobs:
 
       - name: Tests (indexer-os, indexer-core, indexer-ipc)
         if: ${{ !cancelled() }} # one 20-minute run should report check and test failures together
-        run: cargo test --release --locked --target "$TARGET" -p indexer-os -p indexer-core -p indexer-ipc
+        run: cargo test --release --locked --target "$TARGET" -p indexer-os -p indexer-core -p indexer-ipc -- --show-output # OCR languages and timings
 
       # ---- Installer (FEL-231/FEL-203): indexer-pur.exe + DLLs next to the Tauri app, NSIS per-user ----
       - name: List DLL imports of indexer-pur.exe
@@ -90,6 +90,7 @@ jobs:
           & $dumpbin.FullName /nologo /dependents target\$env:TARGET\release\indexer-pur.exe
 
       - name: Stage indexer-pur.exe and DLLs for the bundle
+        if: ${{ !cancelled() }} # the app tests at the end do not compile without these files
         shell: pwsh
         run: |
           $wb = "crates\indexer-app\win-bundle"
@@ -160,4 +161,4 @@ jobs:
 
       - name: Tests (indexer-app)
         if: ${{ !cancelled() }} # last, so a test failure does not hide the installer result
-        run: cargo test --release --locked --target "$TARGET" -p indexer-app
+        run: cargo test --release --locked --target "$TARGET" -p indexer-app -- --show-output

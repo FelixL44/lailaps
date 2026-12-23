@@ -206,14 +206,28 @@ fn macos_ocr_pdf_pages(path: &Path, pages_1based: &[u32]) -> Result<OcrOutput> {
 #[cfg(any(target_os = "windows", test))]
 const OCR_PATH_ENV: &str = "INDEXER_OCR_PATH";
 
+/// Runs before every script. Without `Stop`, PowerShell exits 0 although a call threw; without the
+/// encoding, it writes in the console's OEM code page and umlauts are lost.
+#[cfg(any(target_os = "windows", test))]
+const POWERSHELL_PRELUDE: &str = "$ErrorActionPreference = 'Stop'; \
+         [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false; ";
+
 #[cfg(any(target_os = "windows", test))]
 fn powershell_command(script: &str, path: &Path) -> std::process::Command {
     let mut cmd = std::process::Command::new("powershell");
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env(OCR_PATH_ENV, path);
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &format!("{POWERSHELL_PRELUDE}{script}")])
+        .env(OCR_PATH_ENV, crate::strip_verbatim_prefix(path));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // A console of its own: the prelude would otherwise switch the user's terminal to UTF-8 for good.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd
 }
 
+/// `[Console]::Out` instead of `Write-Output`, which may wrap long text at the console width, mid-word.
 #[cfg(any(target_os = "windows", test))]
 const WINDOWS_OCR_IMAGE_SCRIPT: &str = "Add-Type -AssemblyName System.Runtime.WindowsRuntime; \
          $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]; \
@@ -227,25 +241,11 @@ const WINDOWS_OCR_IMAGE_SCRIPT: &str = "Add-Type -AssemblyName System.Runtime.Wi
          $bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap]); \
          $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages(); \
          $res = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult]); \
-         Write-Output $res.Text";
+         [Console]::Out.WriteLine($res.Text)";
 
 #[cfg(target_os = "windows")]
 fn windows_ocr_image(path: &Path) -> Result<OcrOutput> {
-    let out = powershell_command(WINDOWS_OCR_IMAGE_SCRIPT, path)
-        .output()
-        .context("Failed to execute Windows.Media.Ocr")?;
-    if !out.status.success() {
-        bail!("Windows.Media.Ocr returned non-zero status for {}", path.display());
-    }
-    let full_text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let word_count = count_meaningful_words(&full_text);
-    Ok(OcrOutput {
-        full_text,
-        word_count,
-        mean_confidence: if word_count > 0 { 0.85 } else { 0.0 },
-        blocks: Vec::new(),
-        engine: "windows-media-ocr".to_string(),
-    })
+    run_windows_ocr(WINDOWS_OCR_IMAGE_SCRIPT, path, "windows-media-ocr")
 }
 
 #[cfg(target_os = "windows")]
@@ -264,10 +264,18 @@ fn windows_ocr_pdf_pages(path: &Path, pages_1based: &[u32]) -> Result<OcrOutput>
             engine: "windows-data-pdf-ocr".to_string(),
         });
     }
-    let ps_script = windows_ocr_pdf_script(&page_indices.join(","));
-    let out = powershell_command(&ps_script, path)
+    run_windows_ocr(&windows_ocr_pdf_script(&page_indices.join(",")), path, "windows-data-pdf-ocr")
+}
+
+#[cfg(target_os = "windows")]
+fn run_windows_ocr(script: &str, path: &Path, engine: &str) -> Result<OcrOutput> {
+    let out = powershell_command(script, path)
         .output()
-        .context("Failed to execute Windows PDF + Media.Ocr")?;
+        .with_context(|| format!("Failed to execute {engine}"))?;
+    if !out.status.success() {
+        // No path and no stderr: file names are private and must not end up in logs.
+        bail!("{engine} failed ({})", out.status);
+    }
     let full_text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let word_count = count_meaningful_words(&full_text);
     Ok(OcrOutput {
@@ -275,11 +283,12 @@ fn windows_ocr_pdf_pages(path: &Path, pages_1based: &[u32]) -> Result<OcrOutput>
         word_count,
         mean_confidence: if word_count > 0 { 0.85 } else { 0.0 },
         blocks: Vec::new(),
-        engine: "windows-data-pdf-ocr".to_string(),
+        engine: engine.to_string(),
     })
 }
 
-/// `pages_csv` is digits and commas built from `u32`s, never user text.
+/// `pages_csv` is digits and commas built from `u32`s, never user text. A page that fails is skipped,
+/// as on macOS; only when every page fails is the PDF an error.
 #[cfg(any(target_os = "windows", test))]
 fn windows_ocr_pdf_script(pages_csv: &str) -> String {
     format!(
@@ -294,17 +303,19 @@ fn windows_ocr_pdf_script(pages_csv: &str) -> String {
          $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($env:INDEXER_OCR_PATH)) ([Windows.Storage.StorageFile]); \
          $pdf = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument]); \
          $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages(); \
+         $read = 0; $failed = $null; \
          foreach ($idx in @({pages_csv})) {{ \
-           if ($idx -lt $pdf.PageCount) {{ \
+           if ($idx -lt $pdf.PageCount) {{ try {{ \
              $page = $pdf.GetPage($idx); \
              $ms = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream; \
              $netAct = $asTaskAction.Invoke($null, @($page.RenderToStreamAsync($ms))); $netAct.Wait(-1) | Out-Null; \
              $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ms)) ([Windows.Graphics.Imaging.BitmapDecoder]); \
              $bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap]); \
              $res = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult]); \
-             Write-Output $res.Text \
-           }} \
-         }}"
+             [Console]::Out.WriteLine($res.Text); $read++ \
+           }} catch {{ $failed = $_ }} }} \
+         }}; \
+         if ($failed -and $read -eq 0) {{ throw $failed }}"
     )
 }
 
@@ -338,6 +349,9 @@ pub fn decode_image_rgb_square(path: &Path, size: u32) -> Result<Vec<u8>> {
 pub fn decode_image_rgb_square(path: &Path, _size: u32) -> Result<Vec<u8>> {
     bail!("no OS image decoder for {} on this platform", path.display())
 }
+
+#[cfg(all(test, windows))]
+mod windows_tests;
 
 #[cfg(test)]
 mod tests {

@@ -15,6 +15,7 @@ pub mod ocr;
 pub mod pipe_security;
 pub mod process;
 pub mod provenance;
+pub mod verbatim;
 
 pub use fs_watcher::{
     default_fs_watcher, FsChangeEvent, FsEventKind, FsWatcher, WatcherCheckpoint,
@@ -32,3 +33,4 @@ pub use process::{
 #[cfg(windows)]
 pub use pipe_security::{pipe_server_is_current_user, with_current_user_only_security_attributes};
 pub use provenance::{default_provenance_reader, CloudStubState, FileProvenance, ProvenanceReader};
+pub use verbatim::strip_verbatim_prefix;
