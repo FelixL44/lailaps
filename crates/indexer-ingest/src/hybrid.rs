@@ -96,6 +96,44 @@ impl HybridMode {
     }
 }
 
+/// One part of the hybrid system that the leave-one-out ablation switches off (eval only, FEL-204).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Component {
+    Bm25,
+    Dense,
+    Photo,
+    /// Rank fusion instead of Platt probabilities; modality gate and priors stay.
+    Calibration,
+    ModalityGate,
+    TimePrior,
+    /// Only the prior bonus. Place names stay in the BM25F `geo_provenance` field.
+    GeoPrior,
+}
+
+impl Component {
+    pub const ALL: [Self; 7] = [
+        Self::Bm25,
+        Self::Dense,
+        Self::Photo,
+        Self::Calibration,
+        Self::ModalityGate,
+        Self::TimePrior,
+        Self::GeoPrior,
+    ];
+
+    pub fn stage_id(self) -> &'static str {
+        match self {
+            Self::Bm25 => "S5-no-bm25",
+            Self::Dense => "S5-no-dense",
+            Self::Photo => "S5-no-photo",
+            Self::Calibration => "S5-no-calibration",
+            Self::ModalityGate => "S5-no-modality-gate",
+            Self::TimePrior => "S5-no-time-prior",
+            Self::GeoPrior => "S5-no-geo-prior",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Channel {
     Bm25,
@@ -236,6 +274,7 @@ pub struct HybridIndex {
     meta: HashMap<String, DocMeta>,
     folders: Folders,
     calibration: Option<Calibration>,
+    without: Option<Component>,
     /// (year, month) used to resolve relative phrases such as "letzten Sommer".
     today: (i32, u32),
     metrics: HybridBuildMetrics,
@@ -455,6 +494,7 @@ impl HybridIndex {
             folders: Folders::build(&meta, &canonical_roots),
             meta,
             calibration: None,
+            without: None,
             today: today_ym(),
             metrics,
         }))
@@ -528,13 +568,24 @@ impl HybridIndex {
             folders: Folders::build(&meta, &roots),
             meta,
             calibration: mode.needs_calibration().then(Calibration::public_default),
+            without: None,
             today: today_ym(),
             metrics,
         })
     }
 
     pub fn stage_id(&self) -> &'static str {
-        self.mode.stage_id()
+        self.without.map_or(self.mode.stage_id(), Component::stage_id)
+    }
+
+    /// Eval only: searches without this component until called again. The calibration stays valid,
+    /// because every channel is fitted on its own.
+    pub fn leave_out(&mut self, component: Option<Component>) {
+        self.without = component;
+    }
+
+    fn uses(&self, c: Component) -> bool {
+        self.without != Some(c)
     }
 
     /// Switches an opened index to `S6` top-`depth` reranking with the public-dev calibration.
@@ -631,12 +682,20 @@ impl HybridIndex {
         let to_pairs =
             |hits: Vec<SearchResultHit>| hits.into_iter().map(|h| (h.content_blake3, h.score)).collect();
         let allowed = scope.map(|s| &s.allowed);
-        let bm25 = to_pairs(self.b3.search_in(query, CHANNEL_DEPTH, scope.map_or(&[], |s| &s.folders[..]))?);
-        let dense = to_pairs(self.dense.search_in(query, CHANNEL_DEPTH, allowed)?);
+        let bm25 = if self.uses(Component::Bm25) {
+            to_pairs(self.b3.search_in(query, CHANNEL_DEPTH, scope.map_or(&[], |s| &s.folders[..]))?)
+        } else {
+            Vec::new()
+        };
+        let dense = if self.uses(Component::Dense) {
+            to_pairs(self.dense.search_in(query, CHANNEL_DEPTH, allowed)?)
+        } else {
+            Vec::new()
+        };
         let mut photo = Vec::new();
         let small = allowed
             .and_then(|a| scope_keys(a.iter().filter_map(|h| self.photo_key_of.get(h)).map(|&k| k..k + 1)));
-        if !self.photo_keys.is_empty() && !small.as_ref().is_some_and(Vec::is_empty) {
+        if self.uses(Component::Photo) && !self.photo_keys.is_empty() && !small.as_ref().is_some_and(Vec::is_empty) {
             let q = self.siglip()?.embed_text(query)?;
             let in_scope = |key: u64| allowed.is_none_or(|a| a.contains(&self.photo_keys[key as usize]));
             let sims = if small.is_some() {
@@ -673,12 +732,12 @@ impl HybridIndex {
         (parse_modality(query), parse_time(query, self.today))
     }
 
-    fn modality(query: &str, opts: SearchOpts) -> QueryModality {
-        if opts.modality_prior { parse_modality(query) } else { QueryModality::Unknown }
+    fn modality(&self, query: &str, opts: SearchOpts) -> QueryModality {
+        if opts.modality_prior && self.uses(Component::ModalityGate) { parse_modality(query) } else { QueryModality::Unknown }
     }
 
     fn time_hint(&self, query: &str, opts: SearchOpts) -> TimeHint {
-        if opts.time_prior { parse_time(query, self.today) } else { TimeHint::default() }
+        if opts.time_prior && self.uses(Component::TimePrior) { parse_time(query, self.today) } else { TimeHint::default() }
     }
 
     pub fn search(&self, query: &str, top_k: usize) -> Result<Vec<SearchResultHit>> {
@@ -787,7 +846,7 @@ impl HybridIndex {
     ) -> Result<()> {
         let cal = self.calibration.as_ref().context("S6 used before fit_calibration()")?;
         let (a, b) = *cal.params.get(&Channel::Rerank).context("no reranker calibration")?;
-        let g = Channel::Rerank.gate(Self::modality(query, opts));
+        let g = Channel::Rerank.gate(self.modality(query, opts));
         let n = depth.min(ranked.len());
         let top: Vec<String> = ranked[..n].iter().map(|(h, _)| h.clone()).collect();
         let logits = self.rerank(query, &top.iter().collect::<Vec<_>>())?;
@@ -826,14 +885,20 @@ impl HybridIndex {
                 .calibration
                 .as_ref()
                 .context("calibrated hybrid stage used before fit_calibration()")?;
-            let modality = Self::modality(query, opts);
+            let modality = self.modality(query, opts);
             // noisy-OR: accumulate Π(1 - g·p) per doc and channel group, convert at the end.
             for (ch, hits) in &channels {
                 let (a, b) = cal.params[ch];
                 let g = ch.gate(modality);
-                for (h, s) in hits {
+                for (rank, (h, s)) in hits.iter().enumerate() {
                     let g = if *ch == Channel::Photo && self.has_text(h) { g * TEXT_PHOTO_WEIGHT } else { g };
-                    let p = sigmoid(a * ch.feature(*s) + b);
+                    // Without calibration: the RRF weight as p. For such small p the noisy-OR is the RRF
+                    // sum, and the logit priors keep multiplying the odds.
+                    let p = if self.uses(Component::Calibration) {
+                        sigmoid(a * ch.feature(*s) + b)
+                    } else {
+                        1.0 / (RRF_K + rank as f32 + 1.0)
+                    };
                     let e = parts.entry(h.clone()).or_insert(Evidence {
                         bm25_miss: 1.0,
                         dense_miss: 1.0,
@@ -862,7 +927,7 @@ impl HybridIndex {
                         }
                         HybridMode::PriorsEvent | HybridMode::Rerank { .. } | HybridMode::Ceiling4b => {
                             *prior += TIME_PRIOR_LOGIT * f32::from(time_agreement(&time, meta.event_date.as_deref()));
-                            if places.iter().any(|t| meta.places.contains(t)) {
+                            if self.uses(Component::GeoPrior) && places.iter().any(|t| meta.places.contains(t)) {
                                 *prior += GEO_PRIOR_LOGIT;
                             }
                         }
@@ -1090,7 +1155,7 @@ fn load_reranker(mode: HybridMode, workspace_root: &Path) -> Result<Option<TextE
     }
 }
 
-/// File name + folder (often the strongest cue, e.g. "TranscriptofGrades", and missing from the
+/// File name + folder (often the strongest cue, e.g. "Steuerbescheid", and missing from the
 /// identity header) + identity header (language, date, title/place) + body start.
 fn rerank_text(d: &ExtractedB3Doc) -> String {
     let folder = Path::new(&d.abs_path)
@@ -1245,6 +1310,90 @@ mod tests {
             .unwrap();
         assert_eq!(fast[0].hit.filename, "miete.txt");
         assert!(fast[0].keyword, "BM25 matched 'Mietvertrag' literally, so the hit must say so");
+    }
+
+    /// Leave-one-out: each switch removes exactly its part and switching back restores the ranking
+    /// (skipped if `setup` has not run).
+    #[test]
+    fn leave_out_removes_one_component_and_restores() {
+        let ws = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if !ws.join("models/qwen3-embedding/Qwen3-Embedding-0.6B-Q8_0.gguf").is_file()
+            || !ws.join("models/siglip2/vision_model_fp16.onnx").is_file()
+        {
+            eprintln!("skipping: models not downloaded");
+            return;
+        }
+        let corpus = tempfile::tempdir().unwrap();
+        let at = |name: &str| corpus.path().join(name);
+        std::fs::write(at("miete.txt"), "Mietvertrag Wohnung Lissabon, Datum: 14.03.2019").unwrap();
+        std::fs::write(at("rezept.txt"), "Apfelkuchen mit Zimt und Streuseln, Datum: 02.05.2021").unwrap();
+        image::RgbImage::from_pixel(64, 64, image::Rgb([20, 20, 220])).save(at("blau.png")).unwrap();
+        let mut idx = HybridIndex::build_for_corpus(corpus.path(), &ws, HybridMode::PriorsEvent).unwrap();
+        idx.calibration = Some(Calibration::public_default());
+
+        let q = "Foto Mietvertrag Lissabon 2019";
+        let scores = |idx: &HybridIndex| -> Vec<(String, f32)> {
+            idx.search(q, 10).unwrap().into_iter().map(|h| (h.filename, h.score)).collect()
+        };
+        let full = scores(&idx);
+        for (c, ch) in [(Component::Bm25, 0), (Component::Dense, 1), (Component::Photo, 2)] {
+            idx.leave_out(Some(c));
+            let hits: Vec<bool> = idx.channels(q, None).unwrap().iter().map(|(_, h)| h.is_empty()).collect();
+            assert_eq!(hits, [ch == 0, ch == 1, ch == 2], "{c:?}");
+        }
+        idx.leave_out(Some(Component::ModalityGate));
+        assert_eq!(idx.modality(q, SearchOpts::default()), QueryModality::Unknown);
+        idx.leave_out(Some(Component::TimePrior));
+        assert!(idx.time_hint(q, SearchOpts::default()).is_empty());
+        let prior = |idx: &HybridIndex| {
+            let (_, parts) = idx.first_stage(q, SearchOpts::default(), None).unwrap();
+            parts.values().map(|e| e.prior).fold(0.0, f32::max)
+        };
+        // Give the lease a known place, so the time and geo priors apply to the same file.
+        idx.meta.values_mut().find(|m| m.filename == "miete.txt").unwrap().places.insert("lissabon".into());
+        assert_eq!(prior(&idx), GEO_PRIOR_LOGIT);
+        idx.leave_out(Some(Component::GeoPrior));
+        assert_eq!(prior(&idx), TIME_PRIOR_LOGIT);
+        idx.meta.values_mut().for_each(|m| m.places.clear());
+        idx.leave_out(Some(Component::Calibration));
+        assert_ne!(scores(&idx), full);
+        assert_eq!(idx.stage_id(), "S5-no-calibration");
+        idx.leave_out(None);
+        assert_eq!(scores(&idx), full);
+        assert_eq!(idx.stage_id(), "S5-priors-event-geo");
+    }
+
+    /// Measurement for docs/writeup.md, not a check: how much of the true top 5 the HNSW graph finds
+    /// for text queries against image vectors. Needs models and `eval/public/screenshots/corpus`:
+    /// `cargo test --release -p indexer-ingest hnsw_vs_exact -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement, needs models and the screenshot corpus"]
+    fn hnsw_vs_exact_photo_search() {
+        let ws = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let bench = ws.join("eval/public/screenshots");
+        let idx = HybridIndex::build_for_corpus(&bench.join("corpus"), &ws, HybridMode::PriorsEvent).unwrap();
+        let (mut queries, mut found, mut all_missed) = (0, 0, 0);
+        for line in std::fs::read_to_string(bench.join("queries.jsonl")).unwrap().lines() {
+            let q: serde_json::Value = serde_json::from_str(line).unwrap();
+            if q["primary_slice"] != "photos_visual" || q["split"] != "dev" {
+                continue;
+            }
+            let v = idx.siglip().unwrap().embed_text(q["query"].as_str().unwrap()).unwrap();
+            let exact = idx.photo_index.exact_search(&v, 5).unwrap().keys;
+            let hnsw = idx.photo_index.search(&v, 5).unwrap().keys;
+            let hits = exact.iter().filter(|k| hnsw.contains(k)).count();
+            queries += 1;
+            found += hits;
+            all_missed += usize::from(hits == 0);
+        }
+        println!(
+            "{}",
+            serde_json::json!({
+                "photos": idx.photo_keys.len(), "photo_queries": queries,
+                "hnsw_recall_of_exact_top5": found as f64 / (5 * queries) as f64,
+                "queries_with_whole_top5_missed": all_missed,
+            })
+        );
     }
 
     #[test]

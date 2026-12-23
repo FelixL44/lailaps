@@ -334,8 +334,8 @@ mod tests {
             return;
         }
         let r = TextEmbedder::load(&root, EmbeddingModelKind::Qwen3Reranker06B, None).unwrap();
-        let q = "Notenauszug Auslandssemester Mexiko";
-        let rel = "[es | transcript_UDEM.pdf | Studium/Mexiko]\nUNIVERSIDAD DE MONTERREY Kardex / Transcript of records: Finanzas 9.5, Marketing 8.7, Semestre otoño 2019";
+        let q = "Notenauszug Auslandssemester Spanien";
+        let rel = "[es | expediente.pdf | Studium/Spanien]\nUNIVERSIDAD EJEMPLO Expediente / Transcript of records: Biología 9.1, Historia 8.4, Semestre otoño 2015";
         let unrel = "[de | rezept.txt | Kochen]\nApfelkuchen mit Zimt, 200 g Mehl, 3 Eier, 45 Minuten backen.";
         let t = std::time::Instant::now();
         let l = r.rerank_logits(q, &[rel, unrel]).unwrap();
@@ -344,7 +344,7 @@ mod tests {
         let solo = r.rerank_logits(q, &[rel]).unwrap()[0];
         assert!((solo - a).abs() < 0.05, "batched {a} vs solo {solo}");
         eprintln!("rerank logits rel {a:.2} unrel {b:.2} in {:?} for 2 docs (cold)", t.elapsed());
-        let long = format!("{rel} {}", "Finanzas Marketing Semestre ".repeat(80));
+        let long = format!("{rel} {}", "Biología Historia Semestre ".repeat(80));
         let t = std::time::Instant::now();
         let docs = vec![long.as_str(); 20];
         r.rerank_logits(q, &docs).unwrap();

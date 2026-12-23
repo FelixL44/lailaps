@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
+
+import numpy as np
 
 MANDATORY_SLICES = (
     "cross_lingual",
@@ -15,6 +18,52 @@ MANDATORY_SLICES = (
     "temporal_and_geo",
     "exact_nav",
 )
+
+
+REFERENCE = "S5-priors-event-geo"  # the shipped system
+
+
+def bootstrap_ci(values: np.ndarray, resamples: int = 10_000) -> tuple[float, float]:
+    """95 % percentile bootstrap over queries (fixed seed, so tables are reproducible)."""
+    idx = np.random.default_rng(204).integers(0, len(values), size=(resamples, len(values)))
+    lo, hi = np.percentile(values[idx].mean(axis=1), [2.5, 97.5])
+    return float(lo), float(hi)
+
+
+def sign_test(diff: np.ndarray) -> float:
+    """Exact two-sided sign test on paired per-query differences (ties dropped). On 0/1 scores this
+    is the exact McNemar test."""
+    wins, losses = int((diff > 0).sum()), int((diff < 0).sum())
+    n = wins + losses
+    return min(1.0, 2 * sum(math.comb(n, k) for k in range(min(wins, losses) + 1)) / 2**n)
+
+
+def uncertainty_lines(reports: list[dict]) -> list[str]:
+    ref = next((r for r in reports if r["stage_id"] == REFERENCE and r.get("per_query")), None)
+    if ref is None or not all(r.get("per_query") for r in reports):
+        return []
+    lines = [
+        "",
+        f"## 3. Uncertainty (95 % bootstrap over {ref['overall']['query_count']} queries, 10,000 resamples)",
+        "",
+        f"Δ is paired per query against `{REFERENCE}`. `+/−` counts queries whose top hit is right only here / "
+        "only in the reference; `p` is the exact sign test on those (no correction for the number of rows).",
+        "",
+        "| Stage | R@1 | MRR@10 | Δ R@1 | Δ MRR@10 | R@1 +/− | p |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for r in reports:
+        r1, mrr = (np.array(r["per_query"][m]) for m in ("recall_at_1", "mrr_at_10"))
+        d1, dm = (np.array(ref["per_query"][m]) for m in ("recall_at_1", "mrr_at_10"))
+        d1, dm = r1 - d1, mrr - dm
+        cells = ["{:.3f} [{:.2f}, {:.2f}]".format(v.mean(), *bootstrap_ci(v)) for v in (r1, mrr)]
+        if r is ref:
+            cells += ["—"] * 4
+        else:
+            cells += ["{:+.3f} [{:+.2f}, {:+.2f}]".format(d.mean(), *bootstrap_ci(d)) for d in (d1, dm)]
+            cells += [f"{(d1 > 0).sum()}/{(d1 < 0).sum()}", f"{p:.3f}" if (p := sign_test(d1)) >= 0.001 else "< 0.001"]
+        lines.append(f"| `{r['stage_id']}` | " + " | ".join(cells) + " |")
+    return lines
 
 
 def render_comparison_markdown(reports: list[dict]) -> str:
@@ -50,7 +99,9 @@ def render_comparison_markdown(reports: list[dict]) -> str:
         "",
         "## 2. Recall@1 Breakdown by Mandatory Slice",
         "",
-        "| Stage | " + " | ".join(f"`{s}`" for s in MANDATORY_SLICES) + " |",
+        "| Stage | "
+        + " | ".join(f"`{s}` (n={reports[0]['by_multi_slice'][s]['query_count']})" for s in MANDATORY_SLICES)
+        + " |",
         "| :--- | " + " | ".join("---:" for _ in MANDATORY_SLICES) + " |",
     ])
     for r in reports:
@@ -58,6 +109,7 @@ def render_comparison_markdown(reports: list[dict]) -> str:
         vals = [f"{bm.get(s, {}).get('recall_at_1', 0.0):.3f}" for s in MANDATORY_SLICES]
         lines.append(f"| `{r['stage_id']}` | " + " | ".join(vals) + " |")
 
+    lines.extend(uncertainty_lines(reports))
     lines.append("")
     return "\n".join(lines)
 

@@ -175,6 +175,11 @@ pub fn run_evaluation(
         split_evaluated: config.split.as_str().to_string(),
         timestamp_unix: now_unix,
         overall: SliceMetrics::from_items(&all_metrics),
+        per_query: BTreeMap::from([
+            ("recall_at_1".into(), all_metrics.iter().map(|m| m.recall_at_1).collect()),
+            ("recall_at_5".into(), all_metrics.iter().map(|m| m.recall_at_5).collect()),
+            ("mrr_at_10".into(), all_metrics.iter().map(|m| m.mrr_at_10).collect()),
+        ]),
         by_primary_slice,
         by_multi_slice,
         latency: LatencySummary::from_durations_ms(&latencies_ms),

@@ -1,4 +1,4 @@
-.PHONY: build setup verify test verify-sandbox corpus-public eval-public eval-dense eval-hybrid eval-screenshots
+.PHONY: build setup verify test verify-sandbox corpus-public eval-public eval-baselines eval-final eval-dense eval-hybrid eval-screenshots
 
 build:
 	cargo build --release -p indexer-cli
@@ -21,7 +21,21 @@ verify-sandbox: build
 corpus-public:
 	uv run --project eval --python 3.12 python eval/make_messy_corpus.py --target-files 3000
 
-eval-public: build
+# FEL-204: the whole ladder B0-S7 plus leave-one-out on `dev`. S1, S6 and S7 need `indexer-pur setup --ceiling`
+# (+5.6 GB) and are skipped without it.
+eval-public: setup
+	@test -d eval/public/corpus || uv run --project eval --python 3.12 python eval/make_messy_corpus.py --target-files 3000
+	uv run --project eval --python 3.12 python eval/run_ladder.py
+
+# FEL-204: the official run on the frozen `test` split. Once, on a final and committed system:
+#   make eval-final CONFIRM_TEST_SPLIT=yes PERSONAL_CORPUS=~/Documents
+# DATASETS=public leaves the personal set out. RESUME=1 only finishes a crashed run.
+DATASETS ?= public personal
+eval-final: build
+	uv run --project eval --python 3.12 python eval/run_ladder.py --split test --datasets $(DATASETS) \
+		--confirm "$(CONFIRM_TEST_SPLIT)" $(if $(PERSONAL_CORPUS),--personal-corpus "$(PERSONAL_CORPUS)") $(if $(RESUME),--resume)
+
+eval-baselines: build
 	@test -d eval/public/corpus || uv run --project eval --python 3.12 python eval/make_messy_corpus.py --target-files 3000
 	./target/release/indexer-pur eval \
 		--queries eval/public/queries.jsonl \
@@ -99,5 +113,5 @@ eval-hybrid: build
 eval-screenshots: build
 	@test -d eval/public/screenshots/corpus || uv run --project eval --python 3.12 python eval/make_screenshot_corpus.py
 	./target/release/indexer-pur eval --queries eval/public/screenshots/queries.jsonl --corpus eval/public/screenshots/corpus \
-		--stage s6-routed-k5 --shipped-calibration --dataset-name screenshots \
-		--out-md eval/public/reports/screenshots_s6-routed-k5.md --out-json eval/public/reports/screenshots_s6-routed-k5.json
+		--stage s5-priors --shipped-calibration --dataset-name screenshots \
+		--out-md eval/public/reports/screenshots_s5-priors.md --out-json eval/public/reports/screenshots_s5-priors.json

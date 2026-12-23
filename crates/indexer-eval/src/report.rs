@@ -9,6 +9,7 @@ use crate::schema::EvalSlice;
 ///
 /// **Privacy invariant (AGENTS.md Rule 3):** Contains zero query texts, file paths, filenames,
 /// or `content_blake3` hashes — safe to commit aggregated tables even from `eval/personal/` runs.
+/// `per_query` holds bare scores, so JSON files from `eval/personal/` still stay in that folder.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalRunReport {
     pub stage_id: String,
@@ -16,6 +17,10 @@ pub struct EvalRunReport {
     pub split_evaluated: String,
     pub timestamp_unix: u64,
     pub overall: SliceMetrics,
+    /// `recall_at_1`, `recall_at_5` and `mrr_at_10` of every query in query-file order, for bootstrap
+    /// intervals and paired comparisons between stages.
+    #[serde(default)]
+    pub per_query: BTreeMap<String, Vec<f64>>,
     pub by_primary_slice: BTreeMap<String, SliceMetrics>,
     pub by_multi_slice: BTreeMap<String, SliceMetrics>,
     pub latency: LatencySummary,

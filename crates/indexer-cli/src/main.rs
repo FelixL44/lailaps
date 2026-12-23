@@ -16,11 +16,11 @@ use indexer_core::{
 };
 use indexer_eval::{
     load_queries_jsonl, render_markdown_report, run_evaluation, CorpusHashIndex, EvalQuery,
-    EvalRunConfig, FilenameProbeSystem, NullSearchSystem, OracleSearchSystem, RankedFileHit,
+    EvalRunConfig, EvalRunReport, FilenameProbeSystem, NullSearchSystem, OracleSearchSystem, RankedFileHit,
     SearchSystem, SplitSelection, SystemCostSummary,
 };
 use indexer_ingest::{
-    run_ingestion_pipeline, B3FulltextIndex, DenseStageConfig, DenseTextIndex, HybridIndex,
+    run_ingestion_pipeline, B3FulltextIndex, Component, DenseStageConfig, DenseTextIndex, HybridIndex,
     HybridMode, IngestionConfig, SearchOpts,
 };
 use indexer_ipc::{send_request, serve_local_ipc, DaemonStatus, IpcRequest, IpcResponse};
@@ -130,7 +130,7 @@ enum Commands {
         /// Root directory of the evaluated file/photo corpus.
         #[arg(long)]
         corpus: PathBuf,
-        /// Retrieval stage to evaluate (`b0`–`b3`, `s1`, `s2-1024`, `s2-512`, `s3-doc-vector`, `s3-split-context`, `s4-rrf`, `s4-calibrated`, `s5-mtime`, `s5-priors`, `s6-rerank-k5|k10|k20`, `s6-routed-k5|k10`, `oracle`, `null`, `filename-probe`).
+        /// Retrieval stage to evaluate (`b0`–`b3`, `s1`, `s2-1024`, `s2-512`, `s3-doc-vector`, `s3-split-context`, `s4-rrf`, `s4-calibrated`, `s5-mtime`, `s5-priors`, `s5-loo`, `s6-rerank-k5|k10|k20`, `s6-routed-k5|k10`, `oracle`, `null`, `filename-probe`).
         #[arg(long, value_enum, default_value_t = EvalStageArg::B2)]
         stage: EvalStageArg,
         /// Dataset split to evaluate (`dev` by default; `test` is frozen per AGENTS.md Rule 4).
@@ -192,6 +192,10 @@ enum EvalStageArg {
     /// `S7` ceiling: `s5-priors` with the 4B dense channel.
     #[value(name = "s7-hybrid-4b")]
     S7Hybrid4b,
+    /// Leave-one-out on `s5-priors`: builds the index once and writes one report per missing
+    /// component next to `--out-json`/`--out-md` (`<name>.S5-no-dense.json`).
+    #[value(name = "s5-loo")]
+    S5LeaveOneOut,
     S4Rrf,
     S4Calibrated,
     S5Mtime,
@@ -747,6 +751,7 @@ fn run_eval_cmd(
             | EvalStageArg::S4Calibrated
             | EvalStageArg::S5Mtime
             | EvalStageArg::S5Priors
+            | EvalStageArg::S5LeaveOneOut
             | EvalStageArg::S6RerankK5
             | EvalStageArg::S6RerankK10
             | EvalStageArg::S6RerankK20
@@ -821,6 +826,18 @@ fn run_eval_cmd(
         EvalStageArg::S5Priors => {
             hybrid_stage(corpus_dir, paths, HybridMode::PriorsEvent, fit_on, out_json.as_ref())?
         }
+        EvalStageArg::S5LeaveOneOut => {
+            let mut sys = hybrid_adapter(corpus_dir, paths, HybridMode::PriorsEvent, fit_on, out_json.as_ref())?;
+            for c in std::iter::once(None).chain(Component::ALL.map(Some)) {
+                sys.0.leave_out(c);
+                let name = |p: &Option<PathBuf>, ext: &str| {
+                    p.as_ref().map(|p| c.map_or(p.clone(), |c| p.with_extension(format!("{}.{ext}", c.stage_id()))))
+                };
+                let report = run_evaluation(&sys, &queries, &corpus, &cfg)?;
+                write_report(&report, name(&out_md, "md"), name(&out_json, "json"))?;
+            }
+            return Ok(());
+        }
         EvalStageArg::S6RerankK5
         | EvalStageArg::S6RerankK10
         | EvalStageArg::S6RerankK20
@@ -838,7 +855,11 @@ fn run_eval_cmd(
     };
 
     let report = run_evaluation(system_box.as_ref(), &queries, &corpus, &cfg)?;
-    let md = render_markdown_report(&report);
+    write_report(&report, out_md, out_json)
+}
+
+fn write_report(report: &EvalRunReport, out_md: Option<PathBuf>, out_json: Option<PathBuf>) -> Result<()> {
+    let md = render_markdown_report(report);
     print!("{md}");
 
     if let Some(md_path) = out_md {
@@ -851,7 +872,7 @@ fn run_eval_cmd(
         if let Some(p) = json_path.parent() {
             std::fs::create_dir_all(p)?;
         }
-        std::fs::write(&json_path, serde_json::to_string_pretty(&report)?)?;
+        std::fs::write(&json_path, serde_json::to_string_pretty(report)?)?;
     }
 
     Ok(())
@@ -949,6 +970,16 @@ fn hybrid_stage(
     queries: &[EvalQuery],
     out_json: Option<&PathBuf>,
 ) -> Result<Box<dyn SearchSystem>> {
+    Ok(Box::new(hybrid_adapter(corpus_dir, paths, mode, queries, out_json)?))
+}
+
+fn hybrid_adapter(
+    corpus_dir: &std::path::Path,
+    paths: &RuntimePaths,
+    mode: HybridMode,
+    queries: &[EvalQuery],
+    out_json: Option<&PathBuf>,
+) -> Result<HybridAdapter> {
     let mut idx = HybridIndex::build_for_corpus(corpus_dir, &paths.root_dir, mode)?;
     if queries.is_empty() {
         idx.use_shipped_calibration();
@@ -973,7 +1004,7 @@ fn hybrid_stage(
             std::fs::write(p.with_extension("calibration.json"), serde_json::to_string_pretty(cal)?)?;
         }
     }
-    Ok(Box::new(HybridAdapter(idx, std::fs::canonicalize(corpus_dir)?)))
+    Ok(HybridAdapter(idx, std::fs::canonicalize(corpus_dir)?))
 }
 
 /// The index plus the canonical corpus root that relative query scopes resolve against.

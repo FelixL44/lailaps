@@ -7,6 +7,16 @@ Blitzschneller, 100 % lokaler, multimodaler Datei- und Foto-Indexer für **macOS
 
 Siehe [PLAN.md](./PLAN.md) für Leitfrage, Evaluationsdesign, Cross-Platform-Architektur, Ablationsplan und Meilensteine.
 
+## Benchmark reproduzieren
+
+Voraussetzungen (macOS): Rust (stable), Xcode Command Line Tools, `cmake`, [`uv`](https://docs.astral.sh/uv/), rund 10 GB Platz. Den Klon nicht in einen versteckten Ordner oder nach `/tmp` legen, sonst indexiert Spotlight das Testkorpus nicht.
+
+```bash
+make eval-public
+```
+
+Der Befehl baut das Programm, lädt die Modelle des Produkts (1,1 GB, SHA-256-geprüft), erzeugt das synthetische Korpus und schreibt die Ablationstabelle nach `eval/public/reports/dev_ablation_table.md`. Die Stufen `S1`, `S6` und `S7` brauchen weitere Modelle (5,6 GB) und werden sonst übersprungen: vorher `make build && ./target/release/indexer-pur setup --ceiling` ausführen. Methodik: [eval/PROTOCOL.md](./eval/PROTOCOL.md), Ergebnisse: [docs/writeup.md](./docs/writeup.md) (Entwurf, nur `dev`).
+
 ## Such-UI (`ui/`)
 
 Statisches HTML/JS ohne Build-Schritt, später das Frontend der Tauri-App (FEL-231). Die UI spricht nur IPC-v2-Nachrichten (`crates/indexer-ipc`); außerhalb von Tauri antwortet `ui/mock.js` mit Beispieldaten.

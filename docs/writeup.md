@@ -1,0 +1,258 @@
+# Known-item search over one person's files, on one laptop
+
+> **Draft. Every number below comes from the `dev` split** (30 queries on a synthetic corpus; calibration was fitted on the same 30 queries). The frozen `test` split has not been evaluated. Section 9 is where its numbers go. Section 11 maps every number to a report file.
+
+## Summary
+
+- **Task.** Find the one file or photo a person has in mind, in German, English, Spanish or Portuguese, on a 16 GB laptop, with no network access. The output is a ranked list, not an answer.
+- **System.** Three retrieval channels (BM25F over text and OCR, a 0.6B text embedding model, SigLIP 2 for photos). Each score is turned into a probability, and the probabilities are combined.
+- **Result on `dev`.** Recall@1 is 0.733 (22 of 30, 95 % bootstrap interval 0.57 to 0.87), against 0.367 for full-text search with OCR and 0.200 for a stopword-cleaned Spotlight query.
+- **What carried it.** Removing the text embeddings costs 9 net queries at rank 1, removing the score calibration costs 8. No other single component changes Recall@1 by more than 2 queries, which 30 queries cannot tell from noise.
+- **What did not help.** A 0.6B cross-encoder reranker found no additional query and is switched off in the product. The time prior changed no ranking metric.
+
+## 1. Problem
+
+Personal search is *known-item* retrieval. The person has seen the file, remembers something about it, and is looking for that file, not for files like it. This has three consequences.
+
+1. **One right answer.** Recall@1 is the main metric. A result list full of related documents is a failure if the right one is missing.
+2. **The memory does not match the file.** People remember "the enrolment certificate from the university in Mexico". The file is called `constancia_udg_2024.pdf` and is in Spanish. A photo is called `IMG_5001.jpg` and contains no words.
+3. **Exact queries must not get worse.** Someone who types `package.json` wants `package.json`. A semantic system that loses this is worse than what the operating system ships.
+
+The budget is part of the problem: p95 below 120 ms and at most 1.3 GB of memory for the warm search process, on a MacBook Pro M5 with 16 GB, with a runtime that also works on Windows. Models run through llama.cpp and ONNX Runtime.
+
+## 2. Evaluation design
+
+The evaluation was built before the system, because the easy way to build it is wrong. If you open a file and then write a query for it, the query borrows words from the file. BM25 then looks excellent, and the benchmark measures copying.
+
+**Two collections.**
+
+| | Public | Personal |
+| :--- | :--- | :--- |
+| Files | 3,000, generated from a fixed seed | the author's own |
+| Queries | 120 (30 `dev`, 90 `test`), 20 per slice | planned: 200 to 240, a quarter `dev` |
+| Status | complete, in the repository | **not collected yet**; never leaves the device |
+
+**How personal queries are collected without leakage.** There are two protocols, both enforced by a small tool ([`eval/personal_tools.py`](../eval/personal_tools.py)):
+
+- *Memory first.* The query is recorded before the person looks for the file. The file is linked afterwards.
+- *Five-second flashcards.* A random file is shown for five seconds and hidden. Then the query is written from memory.
+
+**Judgements.** Relevance is stored per content hash (BLAKE3), so renaming a file does not break the ground truth. Grade 2 is the file that was sought. Grade 1 is an older version or another photo of the same burst. Recall and MRR count only grade 2; NDCG uses both.
+
+**Slices.** `cross_lingual`, `opaque_name` (names like `scan_0034.pdf`), `scans_and_doc_photos` (no text layer), `photos_visual`, `temporal_and_geo` and `exact_nav`. A query can belong to several, so the slice counts add up to more than 30.
+
+**Split discipline.** The harness evaluates `dev` unless told otherwise, and logs every `test` run. Calibration is always fitted on `dev`, also when `test` is scored. The official run is one command that refuses to start twice.
+
+**Baselines.** `B0` passes the raw query to Spotlight. `B1` helps Spotlight: stopwords removed, AND first, then OR, ties broken by file name and recency. `B2` is BM25 over names, folders and EXIF. `B3` is BM25F over everything that can be turned into text, including OCR.
+
+## 3. System
+
+**Indexing.** Text comes from the file format directly. Pages with fewer than 50 extractable characters, and all images, go through the operating system's OCR. Photos also get their EXIF date and a place name from an offline city table.
+
+**Three channels.**
+
+- *BM25F* over file name, folder, place and download origin, a header with title and date, and body.
+- *Dense text*: Qwen3-Embedding-0.6B (Q8, 1024 dimensions). Every chunk starts with a header made from the content: language, detected date, first two lines. File names stay out of the vectors, so a rename needs no new embedding.
+- *Photos*: SigLIP 2 base. The query goes through the text tower as `a photo of <query>` and is compared with every image vector.
+
+**Fusion.** Section 5.1 describes it.
+
+**Priors.** The query is parsed for a year or season and for place names. A file whose content date agrees with the query gains 1.2 logits, and one that contradicts it loses 1.2. A matching place adds 1.0. These values were set by hand and not tuned. They are soft: nothing is filtered out.
+
+`S5` is this complete system, and it is what the product ships. `S6` adds a cross-encoder, `S7` swaps in a larger embedding model. Both exist only in the evaluation.
+
+## 4. Results on `dev`
+
+### 4.1 The ladder
+
+All rows ran on one code state from a fresh clone. The p95 column comes from separate development reports, because the machine was busy during the fresh run (Section 8).
+
+| Stage | System | R@1 [95 % CI] | R@5 | MRR@10 | R@1 against `S5` (+/−) | p95 (ms) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| `b0` | Spotlight, raw query | 0.167 [0.03, 0.30] | 0.167 | 0.167 | 0/17 | 366.7 |
+| `b1` | Spotlight, cleaned query | 0.200 [0.07, 0.33] | 0.200 | 0.200 | 1/17 | 1,140.7 |
+| `b2` | BM25 on names, folders, EXIF | 0.133 [0.03, 0.27] | 0.167 | 0.150 | 0/18 | 0.2 |
+| `b3` | BM25F on full text and OCR | 0.367 [0.20, 0.53] | 0.400 | 0.383 | 1/12 | 0.7 |
+| `s1` | dense only: bge-m3 | 0.467 [0.30, 0.63] | 0.533 | 0.492 | 1/9 | 43.7 |
+| `s2-1024` | dense only: Qwen3 0.6B, 1024 d | 0.467 [0.30, 0.63] | 0.533 | 0.490 | 1/9 | 47.2 |
+| `s2-512` | same, 512 d | 0.433 [0.27, 0.60] | 0.533 | 0.483 | 1/10 | 38.6 |
+| `s3-doc-vector` | + content header, one vector per file | 0.500 [0.33, 0.67] | 0.567 | 0.528 | 1/8 | 29.9 |
+| `s3-split-context` | + content header, chunks | 0.500 [0.33, 0.67] | 0.567 | 0.528 | 1/8 | 29.5 |
+| `s4-rrf` | BM25F + dense + photos, rank fusion | 0.467 [0.30, 0.67] | 0.833 | 0.594 | 1/9 | 52.5 |
+| `s4-calibrated` | same, calibrated fusion | 0.700 [0.53, 0.87] | 0.933 | 0.800 | 0/1 | 50.8 |
+| `s5-mtime` | + time prior on modification date | 0.667 [0.50, 0.83] | 0.933 | 0.775 | 0/2 | 52.2 |
+| **`s5-priors`** | **+ time prior on content date, place prior** | 0.733 [0.57, 0.87] | 0.967 | 0.833 | — | 78.9 |
+| `s6-rerank-k5` | + reranker on top 5 | 0.700 [0.53, 0.87] | 0.967 | 0.811 | 0/1 | 517.8 |
+| `s6-rerank-k10` | + reranker on top 10 | 0.667 [0.50, 0.83] | 0.933 | 0.789 | 0/2 | 953.1 |
+| `s6-rerank-k20` | + reranker on top 20 | 0.667 [0.50, 0.83] | 0.933 | 0.783 | 0/2 | 1,859.4 |
+| `s6-routed-k5` | + reranker on top 5, only if unsure | 0.733 [0.57, 0.87] | 0.967 | 0.833 | 0/0 | 226.2 |
+| `s6-routed-k10` | + reranker on top 10, only if unsure | 0.733 [0.57, 0.87] | 0.967 | 0.833 | 0/0 | 412.5 |
+| `s7-dense-4b` | dense only: Qwen3 4B | 0.600 [0.43, 0.77] | 0.667 | 0.628 | 3/7 | 210.3 |
+| `s7-hybrid-4b` | `S5` with the 4B model | 0.800 [0.67, 0.93] | 1.000 | 0.883 | 2/0 | 234.6 |
+
+`+/−` counts queries that only this stage or only `S5` gets right at rank 1. With 30 queries, a stage needs at least 6 one-sided wins before an exact sign test reaches p < 0.05. The gains over all baselines clear that bar (`b3`: 1/12, p = 0.003). The differences among `s4-calibrated`, `s5`, `s6` and `s7-hybrid-4b` do not: they are one or two queries each.
+
+### 4.2 By slice (Recall@1)
+
+| Stage | `cross_lingual` (5) | `opaque_name` (18) | `scans_and_doc_photos` (5) | `photos_visual` (8) | `temporal_and_geo` (5) | `exact_nav` (5) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `b1` | 0.00 | 0.06 | 0.00 | 0.00 | 0.00 | 1.00 |
+| `b3` | 0.00 | 0.28 | 0.60 | 0.25 | 0.60 | 1.00 |
+| `s3-split-context` | 1.00 | 0.33 | 0.60 | 0.00 | 0.40 | 0.40 |
+| `s4-rrf` | 0.20 | 0.50 | 0.80 | 0.50 | 0.80 | 0.60 |
+| `s4-calibrated` | 0.80 | 0.56 | 0.60 | 0.38 | 0.80 | 1.00 |
+| `s5-mtime` | 0.80 | 0.50 | 0.60 | 0.25 | 0.60 | 1.00 |
+| `s5-priors` | 0.80 | 0.61 | 0.60 | 0.50 | 1.00 | 1.00 |
+| `s6-rerank-k5` | 0.80 | 0.56 | 0.60 | 0.38 | 1.00 | 1.00 |
+| `s7-hybrid-4b` | 0.80 | 0.72 | 1.00 | 0.50 | 1.00 | 1.00 |
+
+With five queries in most slices, one query is 0.20. The slices show where a component works at all, not how well. Three things are visible at this resolution:
+
+- BM25F never finds a cross-lingual target at rank 1 (0 of 5). Dense retrieval finds all 5.
+- Dense retrieval alone loses 3 of 5 exact file-name queries. It cannot be used without BM25.
+- Text channels alone find no purely visual photo. The hits of `B3` in that slice are photos whose place and date are in EXIF.
+
+### 4.3 Leave-one-out
+
+The ladder shows what a component adds in the order in which it was added. Leave-one-out shows what the finished system loses without it. It runs on `S5`, because that is what ships. The index is built once and each component is switched off at query time.
+
+| Without | R@1 | R@5 | MRR@10 | Δ R@1 [95 % CI] | +/− | p |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| *nothing (`S5`)* | 0.733 | 0.967 | 0.833 | — | — | — |
+| BM25F | 0.667 | 0.800 | 0.717 | -0.067 [-0.23, +0.10] | 2/4 | 0.688 |
+| Dense text | 0.433 | 0.633 | 0.512 | -0.300 [-0.50, -0.10] | 1/10 | 0.012 |
+| Photo channel | 0.700 | 0.800 | 0.744 | -0.033 [-0.10, +0.00] | 0/1 | 1.000 |
+| Calibration (rank fusion instead) | 0.467 | 0.733 | 0.557 | -0.267 [-0.47, -0.10] | 1/9 | 0.021 |
+| Query-type gate | 0.733 | 0.967 | 0.829 | +0.000 [+0.00, +0.00] | 0/0 | 1.000 |
+| Time prior | 0.733 | 0.967 | 0.833 | +0.000 [+0.00, +0.00] | 0/0 | 1.000 |
+| Place prior | 0.700 | 0.933 | 0.800 | -0.033 [-0.10, +0.00] | 0/1 | 1.000 |
+
+- **Dense text and calibration carry the system.** Their intervals exclude zero and their exact sign tests give p = 0.012 and p = 0.021. After a Bonferroni correction for seven comparisons (threshold 0.007) neither is significant.
+- **BM25 matters for exactly what it is there for.** Without it, `exact_nav` falls from 1.0 to 0.4, while `cross_lingual` rises from 0.8 to 1.0. The net loss of two queries hides these two opposite effects.
+- **The photo channel shows up at Recall@5** (0.967 to 0.800), not at rank 1. Section 6 explains why photos rarely reach rank 1 on this corpus.
+- **The modality gate and the time prior are not justified by this data.** Without the time prior every metric is identical. BM25F already indexes the content date as text, so "2019" matches lexically. The prior should matter for phrases such as "last summer", and the public queries contain none.
+
+### 4.4 Cost
+
+![Recall@1 against p95 latency and memory](pareto_dev.svg)
+
+Quality is from the fresh run, latency and footprint from the development reports. The memory axis adds the size of the memory-mapped model weights to the process footprint. macOS leaves those pages out of `phys_footprint`, which would make a 4B model look free. By this stricter count `S5` is over 1.3 GB; by footprint alone, which is how the budget was defined, it is at 1,292 MiB, just inside.
+
+## 5. Four findings
+
+### 5.1 Calibrating the scores moved Recall@1, swapping small models did not
+
+The three channels produce numbers that cannot be compared. BM25 is unbounded and depends on the query. Cosines are bounded but not on the same scale: with the fitted parameters, a text cosine reaches a probability of 0.5 at 0.58, a photo cosine already at 0.18.
+
+The usual answer is reciprocal rank fusion, which ignores the scores. It is a poor fit here. Dense and photo search *always* return 50 neighbours, so the first of 50 irrelevant photos gets the same weight as an exact file-name match.
+
+Instead, each channel gets a logistic function fitted on `dev` (Platt scaling), `p = σ(a·f(s) + b)`, with `f(s) = ln(1 + s)` for BM25. A query-type gate `g` lowers photo evidence for document queries and the reverse. The combination assumes independent evidence:
+
+```
+score(file) = logit(1 − Π (1 − g·p)) + priors
+```
+
+Swapping rank fusion for calibrated fusion moves Recall@1 from 0.467 to 0.700 with the same three channels and the same candidates (Recall@20 is 0.967 in both): 9 queries won, 2 lost, p = 0.065. `exact_nav` rises from 0.6 to 1.0. This step also introduces the gate, but leave-one-out shows that the gate alone changes nothing at rank 1. For comparison, each step among the dense stages that fit the budget (`s1` to `s3`) moved Recall@1 by at most one query.
+
+The fit is small: two parameters per channel, 13 to 21 positive examples each (`dev_s5-priors.calibration.json`). It is also the part that transfers worst, since BM25 scores grow with the corpus. The parameters must be refitted on personal `dev` queries before the official personal run.
+
+### 5.2 The modification date is wrong, and using it hurts
+
+Copy a photo folder to a new computer and every file was "modified" today. A time prior on the modification date then punishes the right files.
+
+On `dev`, adding a time prior on the modification date lowers Recall@1 from 0.700 to 0.667, and `temporal_and_geo` from 0.8 to 0.6. Using the date found in the content or in EXIF, together with the place prior, gives 0.733 and 1.0. The direction is what one would expect, but this is one query per step.
+
+Two caveats. The corpus was *built* with false modification dates: 70 % of the distractor documents carry one bulk-copy date. So this measures how much damage that situation does, not how common it is. And the content date only avoids the damage. Leave-one-out assigns the extra query of `S5` to the place prior; the time prior adds nothing here (4.3).
+
+### 5.3 Approximate search failed for photos
+
+HNSW is the default choice for nearest neighbours, and for text vectors it was fine. For photos it silently was not. On a small gallery of 460 images, the graph search returned **none** of the true top 5 for 5 of 22 photo queries, and 77 % of the true top 5 overall.
+
+A plausible reason is the modality gap. Image vectors lie close to each other and all text queries lie far away from them. The graph connects images to images; a walk that enters from far outside can stop in the wrong region. We did not test this explanation further.
+
+The fix is to not approximate. A person has thousands of photos, not billions, and an exact scan over 10,000 of them takes about 5 ms. Together with one more change (images full of text got their own places in the channel), MRR on the gallery rose from 0.553 to 0.712 and Recall@20 from 0.741 to 0.972.
+
+The lesson is about testing: nothing crashed and the results looked plausible. Only the comparison with exact search showed it.
+
+### 5.4 The benchmark could not see the worst failure
+
+On the author's own photo library, short German photo queries returned chat screenshots. The public benchmark showed nothing, because it contained no chat screenshots.
+
+Two attempts to fix this failed in instructive ways:
+
+- **A prefix that helped in practice and cost recall on `dev`.** `a photo of …` before every query pulled German queries back to photos. On `dev` it lowered Recall@20 from 0.967 to 0.933 and MRR from 0.795 to 0.780, because one target photo fell out of the candidate list. This was first reported without the Recall@20 loss and corrected later. The changes in 5.3 brought both back.
+- **A higher BM25 weight that looked neutral and was worse.** Exact word matches counted too little on a larger collection, so BM25 was normalised and raised. `dev` did not move. In real use the results got worse: screenshots that merely *mention* the words rose above the photos. The change was dropped and never committed, so there is no report for it.
+
+The answer was a second small benchmark: 460 images, 36 `dev` queries, where photo queries and screenshot queries pull in opposite directions. A change to the fusion should pass both.
+
+## 6. Error taxonomy
+
+`S5` misses rank 1 for 8 of 30 `dev` queries. All 8 were inspected one by one.
+
+| Cause | Queries | Example |
+| :--- | ---: | :--- |
+| **Same scene, not judged** | 3 | The top result is another photo of a dog in snow. It belongs to a different query, so it counts as wrong. |
+| **Related document wins** | 2 | "Scanned birth certificate … for the passport application" returns the passport scan. |
+| **Shared words beat the answer** | 2 | German "Studienbescheinigung" matches two German certificates; the Spanish one from Mexico is third. |
+| **False friend across channels** | 1 | "Rotes Auto" (red car) matches the Portuguese "*Auto* de vistoria", an inspection record. |
+
+Seven of the 8 targets are in the top 3. One is lost completely: a query with the compound "Mietkautionsbürgschaftsschein" for a scan titled "Bürgschaftsurkunde für Mietkaution". BM25 does not split compounds, and the embedding model preferred another letter about a deposit.
+
+The first row is a flaw in the benchmark, not in the search. The generator draws several photos of the same scene for different queries, and the judgements do not know about each other. A query such as "brown dog in deep snow" cannot tell them apart. This puts a ceiling on Recall@1 for photos, and it affects `test` in the same way. The judgements were left as they are, because `test` is frozen; Recall@5 is the more meaningful photo metric here.
+
+## 7. Negative results
+
+**The reranker did not help.** Qwen3-Reranker-0.6B re-scores the top 5, 10 or 20 files, and its calibrated probability replaces the dense evidence. Recall@1 falls from 0.733 to 0.700, 0.667 and 0.667. A router that skips the reranker when the first result leads clearly restores exactly 0.733 and gains nothing. In the development reports p95 rises from 79 ms to 518 ms (top 5) and 226 ms (routed). An earlier version, in which the reranker also replaced BM25 evidence, scored 0.2 on `exact_nav`: a cross-encoder does not reward an exact file name.
+
+There is a plausible reason. The reranker reads text, and half of the remaining errors are photos. It is also a small model reading at most 256 tokens. The public corpus has almost no long documents, where a cross-encoder might do better, so this result does not settle the question for real files.
+
+**The 4B model is better and does not fit.** Replacing the 0.6B embedding model with the 4B version gives the best row in the table: Recall@1 0.800, Recall@5 1.000, and all five scan queries at rank 1. The gain over `S5` is two queries (p = 0.5). The price is certain: 4.0 GiB of weights instead of 0.6, a p95 two to three times that of `S5` (235 against 79 ms in the development reports, 122 against 50 ms in the fresh run), and dense indexing at 166 instead of 1,059 files per minute. If the gain holds on `test`, the text model is the next thing to improve, not the fusion.
+
+**Chunking could not be tested.** One vector per document and overlapping chunks give identical results, because no synthetic document is long enough to be split. The public benchmark says nothing about this choice.
+
+**Matryoshka truncation to 512 dimensions** halves the vector index and loses one query at rank 1 (0.467 to 0.433). That is within noise.
+
+**LLM query rewriting was not run.** It was planned as part of `S7` and would need several more gigabytes of memory.
+
+## 8. Threats to validity
+
+- **30 queries.** One query is 0.033. The interval around the main result is 0.30 wide. Most neighbouring rungs of the ladder cannot be separated.
+- **`dev` was used for decisions.** Calibration was fitted on the same 30 queries that are reported here, and many choices were made by looking at them. The numbers are optimistic by an unknown amount.
+- **Synthetic data.** The photos are drawings and the scans are clean. The same author wrote the documents and the queries, with rules against shared words but no independent check.
+- **Latency.** Reports were written on different days and code states. For `S5`, the committed p95 has been 51, 77, 79 and 81 ms. The fresh run gave 50 ms. Differences of this size between stages mean nothing. The p95 of `S6` was partly measured under load. The official run has to happen on an idle machine.
+- **Spotlight.** `B0` and `B1` depend on the system's own index. In a fresh clone, `B0` first scored 0.000 because Spotlight had not finished; the runner now waits for it.
+
+## 9. Test results
+
+> **To be filled by the one official run** (`make eval-final`, see [PROTOCOL.md](../eval/PROTOCOL.md)). Nothing in this section may be used to change the system afterwards.
+
+- [ ] Public, `test`, 90 queries: ladder, slices, leave-one-out from `eval/public/reports/test_ablation_table.md` and `test_loo_table.md`
+- [ ] Personal, `test`, about 150 to 180 queries: the same tables, aggregated only
+- [ ] Pareto plot: `python eval/pareto_plot.py eval/public/reports --split test --out-svg docs/pareto_test.svg`
+- [ ] Which `dev` findings hold: dense and calibration in leave-one-out, no gain from the reranker, no gain from the time prior
+
+## 10. Reproduce
+
+```bash
+make eval-public
+```
+
+builds the binary, downloads the pinned models, generates the corpus and writes the tables of Section 4. It was checked from a fresh clone on macOS with models that were already on disk. `S1`, `S6` and `S7` need models the product does not use (5.6 GB, `./target/release/indexer-pur setup --ceiling`) and are skipped without them.
+
+## 11. Sources
+
+All paths are relative to `eval/public/reports/`.
+
+| Numbers | File |
+| :--- | :--- |
+| Quality in 4.1, 4.2, 5.1, 5.2, 7; p95 where marked as fresh run | `rehearsal-dev/dev_ablation_table.md` and the `dev_*.json` next to it |
+| Leave-one-out, 4.3 | `rehearsal-dev/dev_loo_table.md` |
+| p95 and footprint in 4.1, 4.4, 7 | `dev_<stage>.json` (development reports) |
+| Exact against approximate photo search, 5.3 | `screenshots_hnsw_vs_exact.json` (test `hnsw_vs_exact_photo_search`) |
+| Photo gallery before and after, 5.3 | `screenshots_before-fel237.json`, `screenshots_s6-routed-k5.json`; `S5` alone: `screenshots_s5-priors.json` |
+| Effect of the caption prefix, 5.4 | `dev_s5-priors_at-9322430.json`; before: `git show 9e831f6:eval/public/reports/dev_s5-priors.json` |
+| First reranker version (`exact_nav` 0.2), 7 | `git show 6afd4e9:eval/public/reports/dev_s6-rerank-k20.json` |
+| Earlier p95 values of `S5`, 8 | `git log -p -- eval/public/reports/dev_s5-priors.json` |
+| Model sizes | `crates/indexer-core/src/artifacts.rs` |
+
+Without a report file: the failed BM25 change in 5.4 (never committed), in 5.3 the 5 ms for an exact scan and the statement that HNSW was fine for text vectors, the observations on the author's own photo library in 5.4, and the inspection in Section 6.
