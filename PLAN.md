@@ -109,7 +109,7 @@ Ein schwebendes Suchfeld, das auch Laien am Familien-PC ohne Erklärung bedienen
 - **Foto-Streifen-Regel:** ✅ Nur wenn unter den Treffern **≥ 3 Fotos** sind **und mindestens eins in den Top 3** steht, erscheint oben ein Streifen „Fotos“ (max. 8 Kacheln mit Monat/Jahr), darunter „Dokumente“. Sonst bleiben Fotos in der normalen Liste an ihrem Rang. So reißt ein einzelnes Foto die Liste nicht auseinander, und Fotos weit unten springen nicht über ein besseres Dokument. Navigation und `⌘1–9` folgen der Anzeige (erst Streifen, dann Dokumente).
 - Der Streifen ist reine Darstellung. ⚠ FEL-232 muss deshalb den **Daemon-Rang** protokollieren, nicht die Anzeigeposition.
 
-**Vorschau-Spalte rechts.** ✅ Großes Thumbnail (Foto) bzw. Seitenausschnitt mit Snippet, Dateiname, Badge, „Gefunden über“-Chips aus `reasons` (`filename`, `folder`, `text`, `ocr`, `image_content`, `place`, `date`, `modality`, `provenance`; Text rendert der Daemon, z. B. „Text S. 1“, „Ort Bariloche“) und „Ort“ = Elternordner (Home als `~`). ⚠ Daemon füllt Snippets und `thumbnail_path` noch nicht (FEL-229/FEL-231); der Seitenausschnitt ist im Mock ein Platzhalter.
+**Vorschau-Spalte rechts.** ✅ Großes Thumbnail (Foto) bzw. Seitenausschnitt mit Snippet, Dateiname, Badge, „Gefunden über“-Chips aus `reasons` (`filename`, `folder`, `text`, `ocr`, `image_content`, `place`, `date`, `modality`, `provenance`; Text rendert der Daemon, z. B. „Text S. 1“, „Ort Bariloche“) und „Ort“ = Elternordner (Home als `~`). ⚠ Daemon füllt Snippets und `thumbnail_path` noch nicht (FEL-229/FEL-231); der Seitenausschnitt ist im Mock ein Platzhalter. Ein Klick auf das Bild öffnet dieselbe große Vorschau wie die Leertaste.
 
 **Tastenbelegung** (✅ in `app.js`; Modifier: macOS `⌘`/`⌥`, Windows `Ctrl`/`Alt`):
 

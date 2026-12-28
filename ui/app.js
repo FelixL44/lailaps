@@ -140,7 +140,7 @@
     if (!h) return '';
     const vis = h.modality === 'photo' && h.thumbnail_path ? `<div class="big"><img src="${thumb(h)}" alt=""></div>`
       : `<div class="page"><div class="ln" style="width:45%"></div><p>${hl(h.snippet || h.filename, words)}</p><div class="ln"></div><div class="ln" style="width:80%"></div><div class="ln" style="width:65%"></div></div>`;
-    return `${vis}<h3>${esc(h.filename)}</h3><div class="badge">${esc(h.badge)}</div>
+    return `<button class="shot" aria-label="Große Vorschau von ${esc(h.filename)}">${vis}</button><h3>${esc(h.filename)}</h3><div class="badge">${esc(h.badge)}</div>
       ${h.reasons.length ? `<div class="lbl">Gefunden über</div><div class="why">${h.reasons.map(r => `<span>${esc(r.label)}</span>`).join('')}</div>` : ''}
       <div class="lbl">Ort</div><div class="path">${esc(pretty(parentOf(h.abs_path)))}/</div>`;
   }
@@ -245,6 +245,7 @@
     body.querySelectorAll('.prior button').forEach(b => b.onclick = () => {
       const k = b.dataset.k; S.disabled.has(k) ? S.disabled.delete(k) : S.disabled.add(k); update(true); q.focus();
     });
+    const shot = body.querySelector('.shot'); if (shot) shot.onclick = () => { q.focus(); quickLook(); };
     const d = $('dropScope'); if (d) d.onclick = () => { clearScope(); update(); q.focus(); };
     const on = body.querySelector('.on'); if (on) on.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
@@ -252,7 +253,7 @@
   /* ---------- actions ---------- */
   function toast(msg) {
     document.querySelectorAll('.toast').forEach(t => t.remove());
-    const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg; document.body.appendChild(t);
+    const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg; (qlOpen() || document.body).appendChild(t);
     setTimeout(() => t.remove(), 2200);
   }
   // Not saved before the stored list has been read, so a failed read can never overwrite it.
@@ -286,25 +287,78 @@
     }
   }
   function quickLook() {
-    const h = S.nav[S.sel]; if (!h || h === S.looking) return;
+    const h = S.nav[S.sel]; if (!h) return;
+    const here = B.isMock || !MAC, photo = h.modality === 'photo' && h.thumbnail_path;
+    if (here && photo) showPreview(h); // the thumbnail at once, the full picture when it is read
+    if (h === S.looking) return;
     S.looking = h;
     if (!MAC && h.modality === 'pdf') toast('Vorschau wird geladen …'); // Windows takes a second or two to draw the page
-    B.preview(h.abs_path).finally(() => { if (S.looking === h) S.looking = null; }).then(
-      url => { if ((B.isMock || !MAC) && S.nav[S.sel] === h) showPreview(h, url); }, // not over a newer selection
-      err => toast(/^Die Datei liegt/.test(err) ? err : 'Keine Vorschau für ' + h.filename + '. Wurde die Datei verschoben?'));
+    B.preview(h.abs_path).finally(() => { if (S.looking === h) S.looking = null; }).then(url => {
+      const ql = document.querySelector('.ql');
+      if (here && photo) { if (url && ql && ql.hit === h) sharpen(ql, url); }
+      else if (here && S.nav[S.sel] === h) showPreview(h, url); // not over a newer selection
+    }, err => toast(/^Die Datei liegt/.test(err) ? err : 'Keine Vorschau für ' + h.filename + '. Wurde die Datei verschoben?'));
   }
   function showPreview(h, url) {
-    if (qlOpen()) return;
-    document.querySelectorAll('.toast').forEach(t => t.remove());
-    const ql = document.createElement('div'); ql.className = 'ql';
-    ql.innerHTML = `<div class="card" role="dialog" aria-label="Vorschau"><header>${esc(h.filename)}<span>Leertaste oder Esc schließt</span></header><div class="content">${
-      url || (h.modality === 'photo' && h.thumbnail_path) ? `<img src="${url || thumb(h)}" alt="">`
-        : `<div class="page"><div class="ln" style="width:40%"></div><p>${esc(h.snippet || '')}</p><div class="ln"></div><div class="ln" style="width:85%"></div><div class="ln" style="width:70%"></div></div>`
-    }</div></div>`;
-    ql.onclick = e => { if (e.target === ql) ql.remove(); };
-    document.body.appendChild(ql);
+    let ql = document.querySelector('.ql');
+    if (ql && ql.hit !== h) { ql.remove(); ql = null; }
+    if (!ql) {
+      document.querySelectorAll('.toast').forEach(t => t.remove());
+      const photo = h.modality === 'photo' && h.thumbnail_path;
+      ql = document.createElement('dialog'); ql.className = 'ql'; ql.hit = h;
+      ql.setAttribute('aria-label', 'Vorschau von ' + h.filename);
+      ql.innerHTML = `<div class="card" tabindex="-1" autofocus><header><b>${esc(h.filename)}</b><span>Leertaste oder Esc schließt</span><button aria-label="Vorschau schließen">×</button></header><div class="content${photo ? '' : ' fly'}">${
+        photo ? `<img class="fly" src="${thumb(h)}" alt="${esc(h.filename)}">` : url ? `<img src="${url}" alt="Erste Seite von ${esc(h.filename)}">`
+          : `<div class="page"><div class="ln" style="width:40%"></div><p>${esc(h.snippet || '')}</p><div class="ln"></div><div class="ln" style="width:85%"></div><div class="ln" style="width:70%"></div></div>`
+      }</div></div>`;
+      const img = ql.querySelector('img.fly'), shown = photo && body.querySelector('.on img');
+      if (shown && shown.naturalWidth) img.style.setProperty('--ratio', shown.naturalWidth / shown.naturalHeight);
+      ql.onclick = e => { if (e.target === ql || e.target.closest('header button')) fly(ql, false); };
+      ql.oncancel = e => { e.preventDefault(); fly(ql, false); };
+      document.body.appendChild(ql);
+    }
+    if (!ql.open) fly(ql, true);
   }
-  const qlOpen = () => document.querySelector('.ql');
+  // Thumbnails are cut to a square: the frame then opens up to the shape of the whole picture.
+  function sharpen(ql, url) {
+    const full = new Image(); full.src = url;
+    full.decode().then(() => {
+      const img = ql.querySelector('img.fly');
+      img.src = url; img.style.setProperty('--ratio', full.naturalWidth / full.naturalHeight);
+    }, () => {}); // unreadable: the thumbnail stays
+  }
+
+  /* The picture in the list is the anchor: it grows into the card and shrinks back into its place.
+     Timing follows two recordings (open-ui 1312027121, 1093833219): fastest at once, then a soft landing. */
+  const calm = matchMedia('(prefers-reduced-motion: reduce)');
+  const REST = { transform: 'none', clipPath: 'inset(0px round 8px)', opacity: 1 };
+  // The largest copy on screen: the preview column, in a narrow window the row or tile.
+  const anchor = () => [...body.querySelectorAll('.shot img, .shot .page, .on img, .on .doc-ico')].filter(el => el.offsetWidth).sort((a, b) => b.offsetWidth - a.offsetWidth)[0];
+  // `el` (without its transform) laid over `src`: scaled evenly, the overhang cut off like object-fit: cover.
+  function over(src, el) {
+    const s = src.getBoundingClientRect(), f = el.getBoundingClientRect();
+    const k = Math.max(s.width / f.width, s.height / f.height);
+    const cut = (full, seen) => Math.max(0, (full - seen / k) / 2) + 'px';
+    return {
+      transform: `translate(${s.x + s.width / 2 - f.x - f.width / 2}px, ${s.y + s.height / 2 - f.y - f.height / 2}px) scale(${k})`,
+      clipPath: `inset(${cut(f.height, s.height)} ${cut(f.width, s.width)} round ${parseFloat(getComputedStyle(src).borderRadius) / k}px)`,
+      opacity: el.tagName === 'IMG' ? 1 : 0, // a page only resembles its miniature, so it fades
+    };
+  }
+  // Can be turned around at any moment: it always starts from what is on screen now.
+  function fly(ql, open) {
+    const el = ql.querySelector('.fly'), src = anchor(), css = getComputedStyle(el);
+    const now = ql.flight && { transform: css.transform, clipPath: css.clipPath, opacity: css.opacity };
+    if (ql.flight) ql.flight.cancel();
+    const away = src && !calm.matches ? over(src, el) : { ...REST, opacity: 0 };
+    ql.classList.toggle('on', open);
+    // Closed at once, only the picture is still on its way: the next key already goes to the search field.
+    if (open) ql.showModal(); else { ql.close(); q.focus(); }
+    if (open && away.opacity) src.classList.add('out');
+    ql.flight = el.animate(open ? [now || away, REST] : [now, away], { duration: calm.matches ? 120 : open ? 320 : 240, easing: 'cubic-bezier(.16, 1, .3, 1)', fill: 'forwards' });
+    if (!open) ql.flight.onfinish = () => { ql.remove(); body.querySelectorAll('.out').forEach(n => n.classList.remove('out')); };
+  }
+  const qlOpen = () => document.querySelector('.ql[open]');
   function setOpen(open) {
     if (!open && !B.isMock) return B.hide();
     panel.classList.toggle('closed', !open); $('reopen').hidden = open;
@@ -340,7 +394,13 @@
     }
   });
   document.addEventListener('keydown', e => {
-    if (qlOpen() && (e.key === ' ' || e.key === 'Escape')) { e.preventDefault(); e.stopPropagation(); qlOpen().remove(); q.focus(); }
+    const ql = qlOpen(); if (!ql) return;
+    const open = e.key === 'Enter' && e.target.tagName !== 'BUTTON';
+    if (e.key !== ' ' && e.key !== 'Escape' && !open) return;
+    e.preventDefault(); e.stopPropagation();
+    if (e.repeat) return; // a held space bar would open and close in turn
+    fly(ql, false);
+    if (open) act(e.metaKey || e.ctrlKey ? 'reveal' : 'open');
   }, true);
   $('reopen').onclick = () => setOpen(true);
 
