@@ -10,15 +10,16 @@
 //! Strictly 0 vectors / 0 neural embeddings — isolates the exact retrieval gain of high-craft
 //! parsing, OCR, EXIF reverse-geocoding, and OS provenance over `B0`–`B2`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use indexer_core::{compute_file_blake3_hex, IndexKey};
 use indexer_os::{
     current_memory_footprint_bytes, default_ocr_engine, default_provenance_reader,
-    enter_background_indexing_mode, is_on_battery_power, OcrEngine, ProvenanceReader,
+    enter_background_indexing_mode, is_network_path, is_on_battery_power, OcrEngine, ProvenanceReader,
 };
 use indexer_search::{
     ascii_fold_lowercase, is_stopword, provenance_domain_tokens, read_fast_exif,
@@ -28,7 +29,7 @@ use indexer_search::priors::unix_secs_to_ymd;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tantivy::collector::TopDocs;
-use tantivy::query::{BooleanQuery, ConstScoreQuery, Occur, Query, QueryParser, RangeQuery};
+use tantivy::query::{BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, Occur, Query, QueryParser, RangeQuery, RegexQuery};
 use tantivy::schema::{
     Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, STORED, STRING,
 };
@@ -64,6 +65,9 @@ pub struct B3BuildMetrics {
     pub provenance_files: usize,
     pub blocked_secrets: usize,
     pub skipped_cloud_stubs: usize,
+    /// Images and PDFs whose text recognition failed (an image without text is no failure).
+    #[serde(default)]
+    pub ocr_failures: usize,
     pub elapsed_secs: f64,
     pub docs_per_min: f64,
     pub photos_per_min: Option<f64>,
@@ -265,6 +269,10 @@ pub(crate) struct ExtractedB3Doc {
     pub(crate) mtime_date: Option<String>,
     /// Place tokens only (offline geocoder / download domain) for the geo prior.
     pub(crate) place_tokens: String,
+    /// Not tried again until the file changes or `build --full`: a file that stays broken would
+    /// otherwise make every update write a new index, and the daemon start the next update.
+    #[serde(default)]
+    pub(crate) ocr_failed: bool,
 }
 
 /// One file as read by an earlier build. Same path, mtime and size = same content, so the next
@@ -298,6 +306,8 @@ pub(crate) enum FileProcessOutcome {
     Indexed(Box<ExtractedB3Doc>),
     BlockedSecret,
     SkippedCloudStub,
+    /// Could not be read this time, e.g. the connection dropped. Never recorded as read.
+    Unreadable,
     Ignored,
 }
 
@@ -394,12 +404,13 @@ impl B3FulltextIndex {
         let mut geocoded_photos = 0usize;
         let mut provenance_files = 0usize;
         let mut skipped_cloud_stubs = 0usize;
+        let mut ocr_failures = 0usize;
 
         for outcome in outcomes {
             match outcome {
                 FileProcessOutcome::BlockedSecret => blocked_secrets += 1,
                 FileProcessOutcome::SkippedCloudStub => skipped_cloud_stubs += 1,
-                FileProcessOutcome::Ignored => {}
+                FileProcessOutcome::Unreadable | FileProcessOutcome::Ignored => {}
                 FileProcessOutcome::Indexed(d) => {
                     indexed_files += 1;
                     if d.was_fast_doc {
@@ -419,6 +430,9 @@ impl B3FulltextIndex {
                     }
                     if d.had_provenance {
                         provenance_files += 1;
+                    }
+                    if d.ocr_failed {
+                        ocr_failures += 1;
                     }
 
                     writer.add_document(doc!(
@@ -460,6 +474,7 @@ impl B3FulltextIndex {
             provenance_files,
             blocked_secrets,
             skipped_cloud_stubs,
+            ocr_failures,
             elapsed_secs,
             docs_per_min: (indexed_files as f64) * 60.0 / elapsed_secs,
             photos_per_min: (total_photos > 0)
@@ -570,7 +585,15 @@ impl B3FulltextIndex {
         parser.set_field_boost(self.f_header, 2.0);
         parser.set_field_boost(self.f_body, 1.0);
 
-        let (mut query, _errs) = parser.parse_query_lenient(&sanitized);
+        let (query, _errs) = parser.parse_query_lenient(&sanitized);
+        let mut any_of = vec![query];
+        for word in compound_parts(&sanitized) {
+            let inside = RegexQuery::from_pattern(&format!(".*{word}.*"), self.f_filename)?;
+            any_of.push(Box::new(BoostQuery::new(Box::new(inside), COMPOUND_SCORE)));
+        }
+        // The best of them plus a tenth of the rest: BM25 scores above COMPOUND_SCORE hardly move
+        // (the fusion is calibrated on them), and the whole word stays ahead of a part.
+        let mut query: Box<dyn Query> = Box::new(DisjunctionMaxQuery::with_tie_breaker(any_of, 0.1));
         if !folders.is_empty() {
             let in_scope: Vec<(Occur, Box<dyn Query>)> =
                 folders.iter().map(|f| (Occur::Should, folder_range(f))).collect();
@@ -617,6 +640,21 @@ impl B3FulltextIndex {
     }
 }
 
+/// BM25 score for a file name that holds a query word, also inside a longer word. The shipped
+/// calibration reads it as p ≈ 0.1: ahead of unrelated files, behind a file named like the query.
+const COMPOUND_SCORE: f32 = 40.0;
+
+/// The query words worth looking for inside longer words of a file name ("Kaution" in
+/// `Mietkautionsbürgschaft.pdf`). Short ones would hit by chance ("Rad" in "Kamerad").
+/// shortcut: file names only; the vocabulary of all texts is too large to scan for every keystroke.
+fn compound_parts(query: &str) -> Vec<String> {
+    split_raw_identifier_parts(query)
+        .iter()
+        .map(|w| ascii_fold_lowercase(w))
+        .filter(|w| w.chars().count() >= 5 && w.chars().all(char::is_alphabetic) && !is_stopword(w))
+        .collect()
+}
+
 /// All stored `abs_path`s below `folder`: the byte range `[folder/, folder0)` (`0` follows `/`,
 /// `]` follows `\\`), so `/Fotos` never matches `/Fotos2`.
 fn folder_range(folder: &str) -> Box<dyn Query> {
@@ -644,20 +682,28 @@ pub(crate) fn extract_corpus_docs(
     let prov_reader = default_provenance_reader();
     // 1. Collect candidate files (pruning excluded & secret dirs immediately)
     let mut candidates: Vec<(PathBuf, FileStamp)> = Vec::new();
-    let mut unreadable: Vec<PathBuf> = Vec::new();
+    let mut unreadable: HashSet<PathBuf> = HashSet::new();
     let mut blocked_secrets = 0usize;
     let mut stack = vec![canonical_root.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
         let Some(rd) = read_dir_or_warn(&dir) else {
-            // Still there but locked, e.g. this process lacks Full Disk Access: an update keeps what
-            // an earlier build could read instead of dropping it from the index.
-            if std::fs::symlink_metadata(&dir).is_ok() {
-                unreadable.push(dir);
-            }
+            // Locked (no Full Disk Access) or a lost connection: an update keeps what an earlier build
+            // could read. "Not found" proves nothing, an ejected drive says that too; a folder that is
+            // really gone is missing from its parent's listing next time.
+            unreadable.insert(dir);
             continue;
         };
-        let mut children: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+        let mut children: Vec<PathBuf> = Vec::new();
+        for entry in rd {
+            match entry {
+                Ok(e) => children.push(e.path()),
+                // The listing is incomplete.
+                Err(_) => {
+                    unreadable.insert(dir.clone());
+                }
+            }
+        }
         children.sort();
         for path in children {
             let name = path
@@ -668,6 +714,7 @@ pub(crate) fn extract_corpus_docs(
                 continue;
             }
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                unreadable.insert(path);
                 continue;
             };
             if meta.file_type().is_symlink() {
@@ -701,8 +748,9 @@ pub(crate) fn extract_corpus_docs(
         }
     }
 
+    let listed: HashSet<String> = candidates.iter().map(|(_, (abs, ..))| abs.clone()).collect();
     for (abs, k) in known {
-        if unreadable.iter().any(|dir| Path::new(abs).starts_with(dir)) {
+        if !listed.contains(abs) && Path::new(abs).ancestors().any(|p| unreadable.contains(p)) {
             candidates.push((abs.into(), (abs.clone(), k.mtime_ns, k.size)));
         }
     }
@@ -716,42 +764,84 @@ pub(crate) fn extract_corpus_docs(
         })
         .build()?;
 
-    let results: Vec<(FileProcessOutcome, bool)> = pool.install(|| {
+    let results: Vec<(FileProcessOutcome, FileStamp, bool)> = pool.install(|| {
         candidates
             .par_iter()
-            .map(|(path, (abs, mtime_ns, size))| {
-                // An mtime of 0 means "unknown", never "unchanged".
-                if let Some(k) = known.get(abs).filter(|k| *mtime_ns != 0 && (k.mtime_ns, k.size) == (*mtime_ns, *size)) {
+            .map(|(path, stamp @ (abs, mtime_ns, size))| {
+                let reuse = |k: &KnownFile| {
                     let outcome = k.doc.clone().map_or(FileProcessOutcome::BlockedSecret, |mut d| {
                         d.folder_path = relative_folder(path, canonical_root); // the roots may have changed
                         FileProcessOutcome::Indexed(d)
                     });
-                    return (outcome, true);
+                    (outcome, (abs.clone(), k.mtime_ns, k.size), true)
+                };
+                let before = known.get(abs);
+                // An mtime of 0 means "unknown", never "unchanged".
+                if let Some(k) = before.filter(|k| *mtime_ns != 0 && (k.mtime_ns, k.size) == (*mtime_ns, *size)) {
+                    return reuse(k);
                 }
-                let outcome = process_single_file_for_b3(
+                let outcome = process_unless_unreadable(
                     path,
                     canonical_root,
                     &geocoder,
                     ocr_engine.as_ref(),
                     prov_reader.as_ref(),
                 );
-                (outcome, false)
+                match before {
+                    // With its old stamp, so the next update tries again.
+                    Some(k) if matches!(outcome, FileProcessOutcome::Unreadable) => reuse(k),
+                    _ => (outcome, stamp.clone(), false),
+                }
             })
             .collect()
     });
-    let reused = results.iter().filter(|(_, known)| *known).count();
-    Ok(Extraction {
-        outcomes: results.into_iter().map(|(o, _)| o).collect(),
-        stamps: candidates.into_iter().map(|(_, stamp)| stamp).collect(),
-        blocked: blocked_secrets,
-        reused,
-    })
+    let mut x = Extraction { blocked: blocked_secrets, ..Default::default() };
+    for (outcome, stamp, reused) in results {
+        x.outcomes.push(outcome);
+        x.stamps.push(stamp);
+        x.reused += usize::from(reused);
+    }
+    Ok(x)
+}
+
+/// Reads a file; on a network drive only one at a time, followed by a pause as long as the read, so
+/// that indexing takes at most half of the line on average.
+/// shortcut: one huge file still fills the line while it is read, pause inside the read loop if
+/// large videos on a share get in the way.
+pub(crate) fn read_gently<T>(on_network: bool, read: impl FnOnce() -> T) -> T {
+    static LINE: Mutex<()> = Mutex::new(());
+    // Windows counts standby as elapsed time: a read across a night must not pause for a night.
+    const MAX_PAUSE: Duration = Duration::from_secs(600);
+    if !on_network {
+        return read();
+    }
+    let _one_at_a_time = LINE.lock().unwrap_or_else(PoisonError::into_inner);
+    let t = Instant::now();
+    let out = read();
+    std::thread::sleep(t.elapsed().min(MAX_PAUSE));
+    out
 }
 
 /// Folder of `path` relative to its index root, always with `/`.
 fn relative_folder(path: &Path, canonical_root: &Path) -> String {
     let rel = path.strip_prefix(canonical_root).unwrap_or(path).to_string_lossy().replace('\\', "/");
     Path::new(&rel).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// A connection lost after the hash looks like a scan without text or a photo without text and date.
+/// Recorded like that, the file would count as read and never be tried again.
+fn process_unless_unreadable(
+    path: &Path,
+    canonical_root: &Path,
+    geocoder: &OfflineGeoResolver,
+    ocr_engine: &dyn OcrEngine,
+    prov_reader: &dyn ProvenanceReader,
+) -> FileProcessOutcome {
+    let outcome = process_single_file_for_b3(path, canonical_root, geocoder, ocr_engine, prov_reader);
+    if matches!(outcome, FileProcessOutcome::Indexed(_)) && std::fs::File::open(path).is_err() {
+        return FileProcessOutcome::Unreadable;
+    }
+    outcome
 }
 
 fn process_single_file_for_b3(
@@ -770,14 +860,16 @@ fn process_single_file_for_b3(
     }
 
     let Ok(prov) = prov_reader.inspect(path) else {
-        return FileProcessOutcome::Ignored;
+        return FileProcessOutcome::Unreadable;
     };
     if prov.cloud_state.is_cloud_stub() {
         return FileProcessOutcome::SkippedCloudStub;
     }
 
-    let Ok((b3, _size)) = compute_file_blake3_hex(path) else {
-        return FileProcessOutcome::Ignored;
+    // shortcut: parser and OCR read the file again, normally from the file cache; hand them these
+    // bytes if a share turns out not to be cached.
+    let Ok((b3, _size)) = read_gently(is_network_path(path), || compute_file_blake3_hex(path)) else {
+        return FileProcessOutcome::Unreadable;
     };
 
     let filename = path
@@ -804,10 +896,12 @@ fn process_single_file_for_b3(
     match modality {
         FileModality::FastPathDocument | FileModality::PdfDocument => {
             let Ok(mut parsed) = parse_fast_path_document(path) else {
-                return FileProcessOutcome::Ignored;
+                let gone = std::fs::File::open(path).is_err();
+                return if gone { FileProcessOutcome::Unreadable } else { FileProcessOutcome::Ignored };
             };
 
             let mut was_ocr_pdf = false;
+            let mut ocr_failed = false;
             if modality == FileModality::PdfDocument && parsed.needs_ocr_escalation {
                 let needed_pages: Vec<u32> = parsed
                     .pages
@@ -843,6 +937,8 @@ fn process_single_file_for_b3(
                         );
                         parsed.identity_header = hdr;
                     }
+                } else {
+                    ocr_failed = true;
                 }
             }
 
@@ -884,6 +980,7 @@ fn process_single_file_for_b3(
                 event_date: parsed.event_date,
                 mtime_date,
                 place_tokens,
+                ocr_failed,
             }))
         }
 
@@ -916,6 +1013,7 @@ fn process_single_file_for_b3(
             let mut header_text = String::new();
             let mut body_text = String::new();
             let mut was_dual_doc_photo = false;
+            let mut ocr_failed = false;
 
             if let Ok(ocr_out) = ocr_engine.recognize_image(path) {
                 if !ocr_out.full_text.is_empty()
@@ -947,6 +1045,8 @@ fn process_single_file_for_b3(
                     }
                     body_text = ocr_out.full_text;
                 }
+            } else {
+                ocr_failed = true;
             }
 
             let badge = if geo_badge_parts.is_empty() {
@@ -984,6 +1084,7 @@ fn process_single_file_for_b3(
                     .map(|d| d.chars().take(10).collect()),
                 mtime_date,
                 place_tokens,
+                ocr_failed,
             }))
         }
 
@@ -1011,6 +1112,7 @@ fn process_single_file_for_b3(
                 event_date: None,
                 mtime_date,
                 place_tokens,
+                ocr_failed: false,
             }))
         }
     }
@@ -1082,6 +1184,39 @@ fn unpack_files(mut buf: &[u8]) -> Result<Vec<(&str, &[u8])>> {
 mod tests {
     use super::*;
 
+    fn as_known(x: Extraction) -> HashMap<String, KnownFile> {
+        x.stamps
+            .into_iter()
+            .zip(x.outcomes)
+            .map(|((path, mtime_ns, size), o)| {
+                let FileProcessOutcome::Indexed(d) = o else { panic!("indexed") };
+                (path, KnownFile { mtime_ns, size, doc: Some(d) })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_broken_image_is_counted_and_not_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("kaputt.png"), "not an image").unwrap();
+        image::RgbImage::from_pixel(64, 64, image::Rgb([20, 20, 220])).save(root.join("ohne_text.png")).unwrap();
+        std::fs::write(root.join("brief.txt"), "Rechnung Fahrrad").unwrap();
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+
+        let first = extract_corpus_docs(&root, &repo_root, &HashMap::new()).unwrap();
+        let idx = B3FulltextIndex::build_from_outcomes(first.outcomes.clone(), 0, None, Instant::now()).unwrap();
+        assert_eq!((idx.build_metrics().ocr_failures, idx.build_metrics().indexed_files), (1, 3));
+        assert_eq!(idx.search("Rechnung", 5).unwrap()[0].filename, "brief.txt");
+        assert_eq!(idx.search("kaputt", 5).unwrap()[0].filename, "kaputt.png", "still findable by name");
+
+        // All three count as unchanged (else the daemon updates forever), and the failure stays known.
+        let again = extract_corpus_docs(&root, &repo_root, &as_known(first)).unwrap();
+        assert_eq!(again.reused, 3);
+        let idx = B3FulltextIndex::build_from_outcomes(again.outcomes, 0, None, Instant::now()).unwrap();
+        assert_eq!(idx.build_metrics().ocr_failures, 1);
+    }
+
     #[cfg(unix)]
     #[test]
     fn an_update_keeps_files_in_a_folder_it_may_not_read() {
@@ -1093,16 +1228,7 @@ mod tests {
         std::fs::write(locked.join("a.txt"), "Hund im Schnee").unwrap();
         std::fs::write(root.join("b.txt"), "Rechnung").unwrap();
         let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let first = extract_corpus_docs(&root, &repo_root, &HashMap::new()).unwrap();
-        let known: HashMap<String, KnownFile> = first
-            .stamps
-            .into_iter()
-            .zip(first.outcomes)
-            .map(|((path, mtime_ns, size), o)| {
-                let FileProcessOutcome::Indexed(d) = o else { panic!("indexed") };
-                (path, KnownFile { mtime_ns, size, doc: Some(d) })
-            })
-            .collect();
+        let known = as_known(extract_corpus_docs(&root, &repo_root, &HashMap::new()).unwrap());
 
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
         let locked_run = extract_corpus_docs(&root, &repo_root, &known).unwrap();
@@ -1171,6 +1297,25 @@ mod tests {
     }
 
     #[test]
+    fn a_word_is_found_inside_a_longer_word_of_a_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in [
+            ("Mietkautionsbürgschaft_2023.txt", "Bank an Vermieter"),
+            ("Kaution.txt", "Überweisung"),
+            ("Kamerad.txt", "Brief"),
+        ] {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        }
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let idx = B3FulltextIndex::build_for_corpus(dir.path(), &repo_root, None).unwrap();
+        let names = |q: &str| idx.search(q, 5).unwrap().into_iter().map(|h| h.filename).collect::<Vec<_>>();
+
+        assert_eq!(names("Kaution"), ["Kaution.txt", "Mietkautionsbürgschaft_2023.txt"]);
+        assert_eq!(names("Buergschaft"), ["Mietkautionsbürgschaft_2023.txt"]);
+        assert!(names("Rad").is_empty());
+    }
+
+    #[test]
     fn b3_finds_notebook_sources_and_unknown_formats_by_name() {
         let dir = tempfile::tempdir().unwrap();
         let nb = r##"{"cells":[{"cell_type":"markdown","source":["# Walmart Umsatzprognose\n"]},
@@ -1186,5 +1331,100 @@ mod tests {
         let pb = idx.search("Energiemonitor Dashboard", 5).unwrap();
         assert_eq!(pb[0].filename, "Energiemonitor_Dashboard.pbix");
         assert_eq!(idx.build_metrics().indexed_files, 2);
+    }
+
+    fn known_from(x: Extraction) -> HashMap<String, KnownFile> {
+        let entry = |((path, mtime_ns, size), o)| match o {
+            FileProcessOutcome::Indexed(doc) => Some((path, KnownFile { mtime_ns, size, doc: Some(doc) })),
+            _ => None,
+        };
+        x.stamps.into_iter().zip(x.outcomes).filter_map(entry).collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_error_keeps_the_known_file_and_is_tried_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mode = |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        let run = |known: &HashMap<String, KnownFile>| extract_corpus_docs(&root, &repo_root, known).unwrap();
+        let body = |known: &HashMap<String, KnownFile>, p: &Path| known[p.to_str().unwrap()].doc.as_ref().unwrap().body.clone();
+        let (folder, old, new) = (root.join("Server"), root.join("Server/alt.txt"), root.join("neu.txt"));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(&old, "Hund im Schnee").unwrap();
+        let known = known_from(run(&HashMap::new()));
+
+        // One known file changed and one new, both unreadable for now.
+        std::fs::write(&old, "Hund am Strand mit Ball").unwrap();
+        std::fs::write(&new, "Rechnung").unwrap();
+        mode(&old, 0o000);
+        mode(&new, 0o000);
+        let mut kept = known;
+        for _ in 0..2 {
+            let x = run(&kept);
+            assert_eq!(x.reused, 1, "kept and not counted as a change, or the daemon updates forever");
+            kept = known_from(x);
+            assert_eq!((kept.len(), body(&kept, &old).as_str()), (1, "Hund im Schnee"));
+        }
+        // The folder lists its names, but not even their dates can be read.
+        mode(&folder, 0o400);
+        let x = run(&kept);
+        mode(&folder, 0o700);
+        assert_eq!(x.reused, 1);
+
+        mode(&old, 0o600);
+        mode(&new, 0o600);
+        let x = run(&kept);
+        assert_eq!(x.reused, 0);
+        let read = known_from(x);
+        assert_eq!((body(&read, &old).as_str(), body(&read, &new).as_str()), ("Hund am Strand mit Ball", "Rechnung"));
+
+        std::fs::remove_file(&old).unwrap();
+        assert_eq!(known_from(run(&read)).len(), 1, "deleted is deleted");
+    }
+
+    #[test]
+    fn a_connection_lost_before_ocr_is_not_a_photo_without_text() {
+        struct Unplugs;
+        impl OcrEngine for Unplugs {
+            fn engine_name(&self) -> &'static str {
+                "unplugs"
+            }
+            fn recognize_image(&self, path: &Path) -> Result<indexer_os::OcrOutput> {
+                std::fs::remove_file(path)?;
+                anyhow::bail!("connection lost")
+            }
+            fn recognize_pdf_pages(&self, path: &Path, _: &[u32]) -> Result<indexer_os::OcrOutput> {
+                self.recognize_image(path)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let photo = dir.path().join("foto.png");
+        std::fs::write(&photo, "x").unwrap();
+        let geo = OfflineGeoResolver::load_from_workspace(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
+        let outcome = process_unless_unreadable(&photo, dir.path(), &geo, &Unplugs, default_provenance_reader().as_ref());
+        assert!(matches!(outcome, FileProcessOutcome::Unreadable));
+    }
+
+    #[test]
+    fn network_reads_take_turns_and_half_of_the_time() {
+        let read = Duration::from_millis(20);
+        let busy = Mutex::new(());
+        let t = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| {
+                    read_gently(true, || {
+                        let _alone = busy.try_lock().expect("one at a time");
+                        std::thread::sleep(read);
+                    })
+                });
+            }
+        });
+        assert!(t.elapsed() >= read * 6, "three reads and three pauses");
+        // Local reads share no lock: nested ones would hang.
+        assert_eq!(read_gently(false, || read_gently(false, || 1)), 1);
     }
 }

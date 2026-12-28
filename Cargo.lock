@@ -2472,6 +2472,9 @@ dependencies = [
  "indexer-core",
  "indexer-ipc",
  "indexer-os",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "serde",
  "serde_json",
  "tauri",
@@ -2479,7 +2482,9 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-global-shortcut",
  "tauri-plugin-opener",
+ "tauri-plugin-single-instance",
  "tempfile",
+ "windows",
 ]
 
 [[package]]
@@ -2521,6 +2526,7 @@ dependencies = [
  "hkdf",
  "indexer-os",
  "libc",
+ "memmap2",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2601,6 +2607,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "windows",
  "windows-sys 0.59.0",
  "zeroize",
 ]
@@ -5588,6 +5595,22 @@ dependencies = [
  "thiserror 2.0.21",
  "url",
  "windows",
+ "zbus",
+]
+
+[[package]]
+name = "tauri-plugin-single-instance"
+version = "2.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "726b6da0dd5bd1344f84f4108a622c07d01923baacb5c803a605189672c5352f"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tauri",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
  "zbus",
 ]
 

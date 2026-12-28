@@ -238,3 +238,65 @@ fn reads_text_from_a_scanned_pdf() {
     println!("OCR TIME PDF, one page: {} ms", start.elapsed().as_millis());
     assert_reads_test_text(&text);
 }
+
+// Quick preview of a PDF (FEL-231).
+
+/// The picture is read back by the OCR, so an empty or cut-off page fails too.
+#[test]
+fn draws_the_first_page_of_a_pdf() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("Fotos Größe Übersicht");
+    std::fs::create_dir(&folder).unwrap();
+    let (jpeg, pdf, png) = (folder.join("seite.jpg"), folder.join("scan 1.pdf"), folder.join("vorschau.png"));
+    draw_jpeg(TEXT, &jpeg);
+    write_scan_pdf(&jpeg, &pdf);
+    let pdf = std::fs::canonicalize(pdf).unwrap(); // as the daemon reports it
+    // The child's messages first: `render_pdf_first_page` does not pass them on.
+    let child = powershell_command(WINDOWS_PDF_PREVIEW_SCRIPT, &pdf).output().unwrap();
+    println!("exit: {}, stderr: {}", child.status, String::from_utf8_lossy(&child.stderr).trim());
+    let start = Instant::now();
+    let picture = render_pdf_first_page(&pdf).unwrap();
+    println!("PDF PREVIEW TIME: {} ms, {} bytes", start.elapsed().as_millis(), picture.len());
+    assert_eq!(picture[16..20], 1200u32.to_be_bytes(), "width in the PNG header");
+    std::fs::write(&png, picture).unwrap();
+    assert_reads_test_text(&PlatformOcrAdapter.recognize_image(&png).unwrap().full_text);
+}
+
+#[test]
+fn broken_or_protected_pdf_has_no_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let (jpeg, pdf) = (dir.path().join("seite.jpg"), dir.path().join("geheim.pdf"));
+    draw_jpeg(TEXT, &jpeg);
+    write_scan_pdf(&jpeg, &pdf);
+    assert!(render_pdf_first_page(&pdf).is_ok(), "test premise: it opens without the password");
+    // Password entries that no password matches. They sit in the trailer, so no offset moves.
+    let mut bytes = std::fs::read(&pdf).unwrap();
+    let at = bytes.windows(10).rposition(|w| w == b"/Root 1 0 ").unwrap();
+    let (key, id) = ("41".repeat(32), "42".repeat(16));
+    let encrypt = format!("/ID [<{id}> <{id}>] /Encrypt << /Filter /Standard /V 1 /R 2 /O <{key}> /U <{key}> /P -4 >> ");
+    bytes.splice(at..at, encrypt.bytes());
+    std::fs::write(&pdf, bytes).unwrap();
+    assert!(render_pdf_first_page(&pdf).is_err(), "password-protected");
+
+    std::fs::write(&pdf, "%PDF-1.4 not a pdf").unwrap();
+    let error = format!("{:#}", render_pdf_first_page(&pdf).unwrap_err());
+    assert!(!error.contains("geheim"), "the error names the file: {error}");
+}
+
+// WIC decoder. What it must return is tested in `ocr.rs`, together with the macOS version.
+
+/// A thread that already is a single-threaded apartment, like the app's UI thread.
+#[test]
+fn image_decoder_works_on_an_sta_thread() {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bild.jpg");
+    std::fs::write(&path, include_bytes!("fixtures/quadrants.jpg")).unwrap();
+    std::thread::spawn(move || {
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.unwrap();
+        assert_eq!(decode_image_rgb_square(&path, 8).unwrap().len(), 8 * 8 * 3);
+        unsafe { CoUninitialize() };
+    })
+    .join()
+    .unwrap();
+}

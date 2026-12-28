@@ -1,9 +1,12 @@
 //! Desktop shell around `ui/` (FEL-231): forwards the window's IPC v2 requests to the local daemon,
-//! opens, previews or reveals search hits, and runs `indexer-pur setup | build | daemon` as child
+//! opens, previews, reveals or drags out search hits, and runs `indexer-pur setup | build | daemon` as child
 //! processes. The window gets exactly the commands in `build.rs`; folder choice, re-indexing and the
 //! model download live in the tray menu, their status in a line of the window.
 //! The window has no frame and floats like Spotlight: a hotkey shows it, losing the focus hides it.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod autostart;
+mod drag;
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -11,21 +14,23 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
-use indexer_core::{ArtifactSource, IndexKey, RuntimePaths, PINNED_ARTIFACTS};
+use indexer_core::{ArtifactSource, IndexKey, RuntimePaths, OCR_FAILED_PREFIX, PINNED_ARTIFACTS};
 use indexer_ipc::{send_request, IpcRequest, IpcResponse, SearchHitDto};
 use indexer_os::{
-    default_keystore, default_provenance_reader, strip_verbatim_prefix, DEFAULT_KEYSTORE_ACCOUNT, DEFAULT_KEYSTORE_SERVICE,
+    default_keystore, default_provenance_reader, render_pdf_first_page, strip_verbatim_prefix, DEFAULT_KEYSTORE_ACCOUNT,
+    DEFAULT_KEYSTORE_SERVICE,
 };
 use serde::{Deserialize, Serialize};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
-use tauri::tray::TrayIconBuilder;
+use tauri::tray::{TrayIconBuilder, TrayIconEvent};
 use tauri::window::{Effect, EffectState, EffectsBuilder};
 use tauri::{
-    AppHandle, LogicalSize, Manager, PhysicalPosition, RunEvent, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    AppHandle, LogicalSize, Manager, PhysicalPosition, RunEvent, State, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -80,6 +85,8 @@ struct AppState {
     preview: Mutex<Option<Child>>,
     /// A native dialog is open. It takes the focus, but the window must not hide then.
     dialog: AtomicBool,
+    /// A file is being dragged out. Hiding the window could end that.
+    dragging: AtomicBool,
     /// Last status text, for a page that finishes loading after it was set.
     status: Mutex<String>,
 }
@@ -155,12 +162,7 @@ fn show_in_photos(uuid: &str) -> Result<bool, String> {
 /// for the window's own preview, `None` for anything the window cannot draw itself.
 #[tauri::command]
 async fn preview_path(state: State<'_, AppState>, path: String) -> Result<Option<String>, String> {
-    let p = checked_hit(&state.hits.lock().unwrap(), &path)?;
-    // Unlike opening, a look must not download the file from iCloud or OneDrive.
-    let source = default_provenance_reader().inspect(&p).map_err(|e| format!("{e:#}"))?;
-    if source.cloud_state.is_cloud_stub() {
-        return Err("Die Datei liegt nur in der Cloud. Mit Enter öffnen lädt sie herunter.".into());
-    }
+    let p = checked_local_hit(&state, &path)?;
     if cfg!(target_os = "macos") {
         let mut open = state.preview.lock().unwrap();
         if !close_preview(&mut open) {
@@ -171,6 +173,24 @@ async fn preview_path(state: State<'_, AppState>, path: String) -> Result<Option
         return Ok(None);
     }
     picture_url(&p).map_err(|e| e.to_string())
+}
+
+/// Pulls the file of a hit out of the window, as the system's own file drag.
+#[tauri::command]
+async fn drag_path(window: WebviewWindow, state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let p = strip_verbatim_prefix(&checked_local_hit(&state, &path)?);
+    let (tx, rx) = mpsc::channel();
+    let w = window.clone();
+    window.run_on_main_thread(move || drop(tx.send(drag::start(&w, &p)))).map_err(|e| e.to_string())?;
+    rx.recv().map_err(|e| e.to_string())?
+}
+
+/// Catches up on the hiding that was put off if the focus went elsewhere during the drag.
+fn drag_ended(app: &AppHandle) {
+    app.state::<AppState>().dragging.store(false, Ordering::SeqCst);
+    if app.get_webview_window("main").is_some_and(|w| !w.is_focused().unwrap_or(true)) {
+        on_focus_lost(app);
+    }
 }
 
 /// `true` when a preview was still open.
@@ -188,13 +208,19 @@ fn picture_url(path: &Path) -> std::io::Result<Option<String>> {
     let mime = match ext.as_str() {
         "jpg" | "jpeg" => "jpeg",
         "png" | "webp" | "bmp" => &ext,
+        // Drawn by Windows in a child process, so the window only ever gets a picture. A protected or
+        // broken file has none; the window then shows the text it found.
+        "pdf" => return Ok(render_pdf_first_page(path).ok().map(|png| data_url("png", &png))),
         _ => return Ok(None),
     };
     if std::fs::metadata(path)?.len() > MAX_BYTES {
         return Ok(None);
     }
-    let data = base64::engine::general_purpose::STANDARD.encode(std::fs::read(path)?);
-    Ok(Some(format!("data:image/{mime};base64,{data}")))
+    Ok(Some(data_url(mime, &std::fs::read(path)?)))
+}
+
+fn data_url(mime: &str, picture: &[u8]) -> String {
+    format!("data:image/{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(picture))
 }
 
 /// What the empty search field shows. File names are private, so it is sealed like the index.
@@ -276,11 +302,12 @@ fn show_window(app: &AppHandle) {
     let _ = w.set_focus();
 }
 
-/// Like Spotlight, a click elsewhere puts the window away. Not while a dialog or the preview has the focus.
+/// Like Spotlight, a click elsewhere puts the window away. Not while a dialog or the preview has the
+/// focus, or a file is being dragged out.
 fn on_focus_lost(app: &AppHandle) {
     let st = app.state::<AppState>();
     let previewing = matches!(st.preview.lock().unwrap().as_mut().map(Child::try_wait), Some(Ok(None)));
-    if !st.dialog.load(Ordering::SeqCst) && !previewing {
+    if !st.dialog.load(Ordering::SeqCst) && !st.dragging.load(Ordering::SeqCst) && !previewing {
         hide_window(app.clone());
     }
 }
@@ -315,6 +342,17 @@ fn checked_hit(hits: &HashSet<String>, path: &str) -> Result<PathBuf, String> {
         return Err(format!("not opened (not a regular file, or an executable type): {path}"));
     }
     Ok(PathBuf::from(path))
+}
+
+/// A `checked_hit` whose content is on this computer. Unlike opening, a look or a drag must not
+/// download the file from iCloud or OneDrive.
+fn checked_local_hit(state: &AppState, path: &str) -> Result<PathBuf, String> {
+    let p = checked_hit(&state.hits.lock().unwrap(), path)?;
+    let source = default_provenance_reader().inspect(&p).map_err(|e| format!("{e:#}"))?;
+    if source.cloud_state.is_cloud_stub() {
+        return Err("Die Datei liegt nur in der Cloud. Mit Enter öffnen lädt sie herunter.".into());
+    }
+    Ok(p)
 }
 
 fn ping(endpoint: &str) -> bool {
@@ -396,8 +434,9 @@ fn stop_own_daemon(st: &AppState) {
     let _ = child.wait();
 }
 
-/// Runs `indexer-pur <args>` to completion; each output line shows up as the status.
-fn run_job(app: &AppHandle, label: &str, args: &[OsString]) -> Result<(), String> {
+/// Runs `indexer-pur <args>` to completion and returns its last output line; each line shows up as
+/// the status.
+fn run_job(app: &AppHandle, label: &str, args: &[OsString]) -> Result<String, String> {
     let st = app.state::<AppState>();
     status(app, &format!("{label} …"));
     spawn_into(&st, &st.job, cli(&st, args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()))?;
@@ -408,16 +447,18 @@ fn run_job(app: &AppHandle, label: &str, args: &[OsString]) -> Result<(), String
         let _ = stderr.read_to_string(&mut s);
         s
     });
+    let mut last = String::new();
     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
         if !line.trim().is_empty() {
             status(app, &format!("{label}: {}", line.trim()));
+            last = line;
         }
     }
     let Some(mut child) = st.job.lock().unwrap().take() else { return Err(format!("{label} abgebrochen")) };
     let code = child.wait().map_err(|e| e.to_string())?;
     let err = err_reader.join().unwrap_or_default();
     if code.success() {
-        return Ok(());
+        return Ok(last);
     }
     let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
     Err(format!("{label} fehlgeschlagen ({code}): {last}"))
@@ -497,7 +538,7 @@ fn ensure_models(app: &AppHandle) -> bool {
         }
     }
     match run_job(app, "Modelle laden", &["setup".into()]) {
-        Ok(()) => true,
+        Ok(_) => true,
         Err(e) => {
             status(app, "Modelle fehlen");
             tell(app, &e);
@@ -541,6 +582,15 @@ fn pick_folders(app: &AppHandle) -> Option<Vec<PathBuf>> {
     (!folders.is_empty()).then_some(folders)
 }
 
+/// The status after a build, from the last line it printed.
+fn built_text(last_line: &str) -> String {
+    match last_line.strip_prefix(OCR_FAILED_PREFIX).and_then(|rest| rest.split(' ').next()) {
+        Some("1") => "Index aktuell. Bei 1 Bild oder PDF ging die Texterkennung nicht.".into(),
+        Some(n) => format!("Index aktuell. Bei {n} Bildern oder PDFs ging die Texterkennung nicht."),
+        None => "Index aktuell".into(),
+    }
+}
+
 fn reindex(app: &AppHandle, folders: &[PathBuf]) {
     let st = app.state::<AppState>();
     if !ensure_models(app) {
@@ -558,7 +608,7 @@ fn reindex(app: &AppHandle, folders: &[PathBuf]) {
     let built = run_job(app, "Einlesen", &args);
     let started = start_daemon(app);
     match (built, started) {
-        (Ok(()), Ok(())) => status(app, "Index aktuell"),
+        (Ok(last), Ok(())) => status(app, &built_text(&last)),
         (Err(e), _) | (_, Err(e)) => {
             status(app, "Fehler");
             tell(app, &e);
@@ -635,10 +685,15 @@ fn main() {
         busy: AtomicBool::new(false),
         preview: Mutex::new(None),
         dialog: AtomicBool::new(false),
+        dragging: AtomicBool::new(false),
         status: Mutex::new(String::new()),
     };
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // First plugin on purpose: a second start only shows the window of the first. macOS does that itself.
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| show_window(app)));
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(
@@ -652,7 +707,7 @@ fn main() {
         )
         .manage(state)
         .invoke_handler(tauri::generate_handler![
-            ipc, open_path, reveal_path, preview_path, load_home, save_home, hide_window, fit_window
+            ipc, open_path, reveal_path, preview_path, drag_path, load_home, save_home, hide_window, fit_window
         ])
         .setup(|app| {
             #[cfg(target_os = "macos")]
@@ -704,12 +759,15 @@ fn main() {
             for item in &hotkeys {
                 hotkey_menu.append(item)?;
             }
+            let login = CheckMenuItem::with_id(app, "login", "Bei der Anmeldung starten", true, autostart::is_on(), None::<&str>)?;
+            let login_shown = login.clone();
             let item = |id: &str, label: &str| MenuItem::with_id(app, id, label, true, None::<&str>);
             let menu = Menu::with_items(
                 app,
                 &[
                     &item("show", "Suche öffnen")?,
                     &hotkey_menu,
+                    &login,
                     &PredefinedMenuItem::separator(app)?,
                     &item("pick", "Ordner wählen und einlesen …")?,
                     &item("reindex", "Neu einlesen")?,
@@ -722,11 +780,26 @@ fn main() {
                 .icon(tauri::include_image!("icons/icon.png"))
                 .tooltip(TITLE)
                 .menu(&menu)
+                // The pointer reaches the icon before the menu opens: show what the system says now.
+                .on_tray_icon_event(move |_, ev| {
+                    if matches!(ev, TrayIconEvent::Enter { .. } | TrayIconEvent::Click { .. }) {
+                        let _ = login_shown.set_checked(autostart::is_on());
+                    }
+                })
                 .on_menu_event(move |app, ev| match ev.id().as_ref() {
                     "show" => show_window(app),
                     "pick" => spawn_flow(app, pick_and_reindex_flow),
                     "reindex" => spawn_flow(app, reindex_flow),
                     "setup" => spawn_flow(app, setup_flow),
+                    "login" => {
+                        // The click has already turned the check mark over: that is what the user wants.
+                        let result = autostart::set(login.is_checked().unwrap_or(false));
+                        let _ = login.set_checked(autostart::is_on());
+                        if let Err(e) = result {
+                            let app = app.clone();
+                            std::thread::spawn(move || tell(&app, &e));
+                        }
+                    }
                     "quit" => app.exit(0),
                     keys => {
                         let Some(n) = HOTKEYS.iter().position(|(k, _)| *k == keys) else { return };
@@ -745,7 +818,10 @@ fn main() {
                 })
                 .build(app)?;
 
-            show_window(app.handle());
+            // At login it waits for its hotkey.
+            if !autostart::started_at_login() {
+                show_window(app.handle());
+            }
             spawn_flow(app.handle(), startup_flow);
             Ok(())
         })
@@ -765,6 +841,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn status_after_a_build_counts_failed_text_recognition() {
+        let line = |n| format!("{OCR_FAILED_PREFIX}{n} image(s)/PDF(s): …");
+        assert_eq!(built_text("Done in 3 s: 12 files"), "Index aktuell");
+        assert!(built_text(&line(1)).contains("Bei 1 Bild oder PDF"));
+        assert!(built_text(&line(17)).contains("Bei 17 Bildern oder PDFs"));
+    }
+
+    #[test]
     fn only_hits_that_are_not_executables_open() {
         let dir = tempfile::tempdir().unwrap();
         let doc = dir.path().join("Rechnung.pdf");
@@ -780,6 +864,15 @@ mod tests {
         assert!(checked_hit(&hits, &s(&exe)).is_err(), "executable type");
         assert!(checked_hit(&hits, &s(&other)).is_err(), "not a hit");
         assert!(checked_hit(&hits, &s(dir.path())).is_err(), "not a regular file");
+    }
+
+    /// The window then shows the text snippet, not an error.
+    #[test]
+    fn broken_pdf_has_no_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("kaputt.pdf");
+        std::fs::write(&pdf, "%PDF-1.4 not a pdf").unwrap();
+        assert_eq!(picture_url(&pdf).unwrap(), None);
     }
 
     #[test]

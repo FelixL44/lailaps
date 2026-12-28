@@ -32,7 +32,7 @@ const TOP2_WEIGHT: f32 = 0.15;
 /// ~6k words: enough for known-item identity, keeps mbox/CSV/textbook dumps from dominating build time.
 const MAX_DENSE_CHUNKS_PER_DOC: usize = 16;
 const MAX_WORD_CHARS: usize = 64;
-/// A folder scope with at most this many vectors is scanned exactly instead of via filtered HNSW.
+/// In a folder scope with at most this many vectors only those are read, not the whole index.
 pub(crate) const EXACT_SCAN_MAX: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -364,15 +364,9 @@ impl DenseTextIndex {
         let q = self.embedder()?.embed_query(query)?;
         // Over-fetch chunks so multi-chunk docs cannot crowd single-chunk docs out of top_k.
         let k = (top_k * 8).max(100).min(self.chunk_doc.len());
-        let sims = match allowed {
-            None => {
-                let m = self.index.search(&q, k)?;
-                m.keys.into_iter().zip(m.distances).map(|(key, d)| (key, 1.0 - d)).collect()
-            }
-            Some(a) => search_in_scope(&self.index, &q, k, small.as_deref(), |key| {
-                a.contains(&self.docs[self.chunk_doc[key as usize] as usize].content_blake3)
-            })?,
-        };
+        let sims = search_in_scope(&self.index, &q, k, small.as_deref(), |key| {
+            allowed.is_none_or(|a| a.contains(&self.docs[self.chunk_doc[key as usize] as usize].content_blake3))
+        })?;
         let mut per_doc: HashMap<u32, Vec<f32>> = HashMap::new();
         for (key, sim) in sims {
             per_doc.entry(self.chunk_doc[key as usize]).or_default().push(sim);
@@ -400,7 +394,7 @@ impl DenseTextIndex {
 }
 
 /// Collects the vector keys of a folder scope, or `None` once there are more than
-/// [`EXACT_SCAN_MAX`] (then filtered HNSW is cheaper than an exact scan).
+/// [`EXACT_SCAN_MAX`] (then scanning everything and filtering is cheaper than reading them one by one).
 pub(crate) fn scope_keys(ranges: impl Iterator<Item = std::ops::Range<u64>>) -> Option<Vec<u64>> {
     let mut keys = Vec::new();
     for r in ranges {
@@ -412,9 +406,10 @@ pub(crate) fn scope_keys(ranges: impl Iterator<Item = std::ops::Range<u64>>) -> 
     Some(keys)
 }
 
-/// Nearest neighbours (key, cosine) best-first, restricted to a scope. With the scope's keys
-/// (`small`) it scans them exactly, because filtered HNSW can run dry on a tiny folder; otherwise
-/// USearch applies `allow` while it walks the graph.
+/// Nearest neighbours (key, cosine) best-first among the vectors `allow` accepts. Always exact: the
+/// HNSW graph walk lost the one right document for every tenth short text query, and the whole true
+/// top 5 for every fifth photo query. With the scope's keys (`small`) only those are read.
+/// shortcut: linear, 18 ms for 50k text vectors on an M5; needs a better graph from about 200k.
 pub(crate) fn search_in_scope(
     index: &Index,
     q: &[f32],
@@ -423,8 +418,17 @@ pub(crate) fn search_in_scope(
     allow: impl Fn(u64) -> bool,
 ) -> Result<Vec<(u64, f32)>> {
     let Some(keys) = small else {
-        let m = index.filtered_search(q, k, allow)?;
-        return Ok(m.keys.into_iter().zip(m.distances).map(|(key, d)| (key, 1.0 - d)).collect());
+        let mut depth = k.min(index.size());
+        loop {
+            let m = index.exact_search(q, depth)?;
+            let hits: Vec<_> =
+                m.keys.into_iter().zip(m.distances).filter(|(key, _)| allow(*key)).map(|(key, d)| (key, 1.0 - d)).take(k).collect();
+            // `k` is a generous over-fetch: an eighth of it inside the scope is enough.
+            if hits.len() >= k.div_ceil(8) || depth == index.size() {
+                return Ok(hits);
+            }
+            depth = (depth * 4).min(index.size());
+        }
     };
     let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
     let qn = norm(q);
@@ -557,10 +561,11 @@ mod tests {
         let exact = search_in_scope(&index, &q, 10, Some(&[2, 3]), |_| unreachable!()).unwrap();
         assert_eq!(exact.iter().map(|x| x.0).collect::<Vec<_>>(), [3, 2]);
         assert!((exact[0].1 - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-2);
-        // Filtered HNSW for large scopes.
+        // Large scopes: scan everything and filter, deeper when the best vectors lie outside.
         let filtered = search_in_scope(&index, &q, 10, None, |k| k % 2 == 1).unwrap();
         assert!(!filtered.is_empty() && filtered.iter().all(|x| x.0 % 2 == 1));
         assert_eq!(filtered[0].0, 1);
+        assert_eq!(search_in_scope(&index, &q, 1, None, |k| k == 2).unwrap()[0].0, 2);
 
         assert_eq!(scope_keys([0..3, 7..8].into_iter()), Some(vec![0, 1, 2, 7]));
         assert_eq!(scope_keys(std::iter::once(0..EXACT_SCAN_MAX as u64 + 1)), None);

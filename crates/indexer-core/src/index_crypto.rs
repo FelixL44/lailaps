@@ -3,16 +3,20 @@
 //! the files reveal neither paths nor text. The file name is the associated data: a sealed file
 //! renamed or swapped for another one fails to open.
 
+use std::io::Read;
+use std::ops::{Deref, Range};
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
-use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng, Payload};
-use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use chacha20poly1305::aead::{Aead, AeadCore, AeadInPlace, KeyInit, OsRng, Payload};
+use chacha20poly1305::{Tag, XChaCha20Poly1305, XNonce};
 use indexer_os::DbMasterKey;
+use memmap2::MmapMut;
 use zeroize::Zeroizing;
 
 const MAGIC: &[u8] = b"IXPS1";
 const NONCE_LEN: usize = 24;
+const TAG_LEN: usize = 16;
 
 pub struct IndexKey(Zeroizing<[u8; 32]>);
 
@@ -50,21 +54,19 @@ impl IndexKey {
         Ok([MAGIC, nonce.as_slice(), &ct].concat())
     }
 
-    pub fn open(&self, label: &str, sealed: &[u8]) -> Result<Vec<u8>> {
+    /// Decrypts `sealed` where it lies and returns the range of the plaintext in it.
+    fn open_in_place(&self, label: &str, sealed: &mut [u8]) -> Result<Range<usize>> {
         let Some(rest) = sealed.strip_prefix(MAGIC) else {
             bail!("{label} is not an encrypted index file (built before FEL-226?)");
         };
-        anyhow::ensure!(rest.len() >= NONCE_LEN, "{label} is truncated");
-        let (nonce, ct) = rest.split_at(NONCE_LEN);
+        anyhow::ensure!(rest.len() >= NONCE_LEN + TAG_LEN, "{label} is truncated");
+        let plain = MAGIC.len() + NONCE_LEN..sealed.len() - TAG_LEN;
+        let nonce = *XNonce::from_slice(&sealed[MAGIC.len()..plain.start]);
+        let tag = *Tag::from_slice(&sealed[plain.end..]);
         self.cipher()
-            .decrypt(
-                XNonce::from_slice(nonce),
-                Payload {
-                    msg: ct,
-                    aad: label.as_bytes(),
-                },
-            )
-            .map_err(|_| anyhow!("{label}: wrong key or damaged file"))
+            .decrypt_in_place_detached(&nonce, label.as_bytes(), &mut sealed[plain.clone()], &tag)
+            .map_err(|_| anyhow!("{label}: wrong key or damaged file"))?;
+        Ok(plain)
     }
 
     /// Seals `plain` into `path` atomically (temp file + rename); the file name is the label.
@@ -77,9 +79,28 @@ impl IndexKey {
         Ok(())
     }
 
-    pub fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
-        let sealed = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
-        self.open(label_of(path)?, &sealed)
+    pub fn read_file(&self, path: &Path) -> Result<Plain> {
+        let read = || -> std::io::Result<(MmapMut, usize)> {
+            let mut file = std::fs::File::open(path)?;
+            let len = usize::try_from(file.metadata()?.len()).map_err(std::io::Error::other)?;
+            let mut buf = MmapMut::map_anon(len.max(1))?;
+            file.read_exact(&mut buf[..len])?;
+            Ok((buf, len))
+        };
+        let (mut buf, len) = read().with_context(|| format!("read {}", path.display()))?;
+        let plain = self.open_in_place(label_of(path)?, &mut buf[..len])?;
+        Ok(Plain(buf, plain))
+    }
+}
+
+/// A decrypted file, in memory of its own (anonymous, never backed by a file). On drop it goes back
+/// to the system at once; macOS malloc kept 300 MB of such buffers after loading a 50k-file index.
+pub struct Plain(MmapMut, Range<usize>);
+
+impl Deref for Plain {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0[self.1.clone()]
     }
 }
 
@@ -103,7 +124,7 @@ mod tests {
         let on_disk = std::fs::read(&a).unwrap();
         assert!(!on_disk.windows(12).any(|w| w == b"Geheimordner"));
         assert_eq!(
-            key.read_file(&a).unwrap(),
+            &key.read_file(&a).unwrap()[..],
             b"Geheimordner/kanarienvogel.txt"
         );
 
@@ -116,21 +137,19 @@ mod tests {
         assert!(key.read_file(&b).is_err(), "renamed file");
         let mut flipped = on_disk.clone();
         *flipped.last_mut().unwrap() ^= 1;
-        assert!(key.open("hybrid.json", &flipped).is_err(), "tampered");
+        assert!(key.open_in_place("hybrid.json", &mut flipped).is_err(), "tampered");
         assert!(
-            key.open("hybrid.json", b"{\"plain\":1}").is_err(),
+            key.open_in_place("hybrid.json", &mut b"{\"plain\":1}".to_vec()).is_err(),
             "legacy plaintext"
         );
-        assert!(key.open("hybrid.json", MAGIC).is_err(), "truncated");
+        assert!(key.open_in_place("hybrid.json", &mut MAGIC.to_vec()).is_err(), "truncated");
     }
 
     #[test]
     fn same_master_key_same_index_key() {
         let m = DbMasterKey::from_bytes([7; 32]);
-        let sealed = IndexKey::derive(&m).seal("x", b"abc").unwrap();
-        assert_eq!(
-            IndexKey::derive(&m.clone()).open("x", &sealed).unwrap(),
-            b"abc"
-        );
+        let mut sealed = IndexKey::derive(&m).seal("x", b"abc").unwrap();
+        let plain = IndexKey::derive(&m.clone()).open_in_place("x", &mut sealed).unwrap();
+        assert_eq!(&sealed[plain], b"abc");
     }
 }

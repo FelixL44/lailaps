@@ -164,15 +164,17 @@ On `dev`, adding a time prior on the modification date lowers Recall@1 from 0.70
 
 Two caveats. The corpus was *built* with false modification dates: 70 % of the distractor documents carry one bulk-copy date. So this measures how much damage that situation does, not how common it is. And the content date only avoids the damage. Leave-one-out assigns the extra query of `S5` to the place prior; the time prior adds nothing here (4.3).
 
-### 5.3 Approximate search failed for photos
+### 5.3 Approximate search failed, first for photos, then for text
 
-HNSW is the default choice for nearest neighbours, and for text vectors it was fine. For photos it silently was not. On a small gallery of 460 images, the graph search returned **none** of the true top 5 for 5 of 22 photo queries, and 77 % of the true top 5 overall.
+HNSW is the default choice for nearest neighbours. For photos it silently failed. On a small gallery of 460 images, the graph search returned **none** of the true top 5 for 5 of 22 photo queries, and 77 % of the true top 5 overall.
 
 A plausible reason is the modality gap. Image vectors lie close to each other and all text queries lie far away from them. The graph connects images to images; a walk that enters from far outside can stop in the wrong region. We did not test this explanation further.
 
 The fix is to not approximate. A person has thousands of photos, not billions, and an exact scan over 10,000 of them takes about 5 ms. Together with one more change (images full of text got their own places in the channel), MRR on the gallery rose from 0.553 to 0.712 and Recall@20 from 0.741 to 0.972.
 
-The lesson is about testing: nothing crashed and the results looked plausible. Only the comparison with exact search showed it.
+For text vectors we first believed HNSW was fine, because all `dev` queries still found their file. It was not. In a side test with 28 short German queries on 2,179 text vectors, the graph search missed the nearest document for 3 of them, for example the only warranty card for the query "Garantie". With a larger search budget (`expansion_search` 1600, most of the index) it found them again. Text search is now exact as well: 18 ms for 50,000 vectors, on `dev` with the same ranking and no higher latency.
+
+The lesson is about testing: nothing crashed and the results looked plausible. Only the comparison with exact search showed it. And a benchmark that stays at 100 % Recall@5 does not prove that every part of the system works.
 
 ### 5.4 The benchmark could not see the worst failure
 
@@ -219,6 +221,7 @@ There is a plausible reason. The reranker reads text, and half of the remaining 
 - **30 queries.** One query is 0.033. The interval around the main result is 0.30 wide. Most neighbouring rungs of the ladder cannot be separated.
 - **`dev` was used for decisions.** Calibration was fitted on the same 30 queries that are reported here, and many choices were made by looking at them. The numbers are optimistic by an unknown amount.
 - **Synthetic data.** The photos are drawings and the scans are clean. The same author wrote the documents and the queries, with rules against shared words but no independent check.
+- **Scale.** One load test with 50,000 synthetic files (36,000 with text, 14,000 photos), same 30 `dev` queries: p50 37 ms, p95 42 ms, Recall@1 0.733, Recall@5 0.967, 47 minutes to build, 113 MB index. A fresh process that opens an index of this size uses 1,290 MiB after 30 searches, just under the budget (measured with placeholder vectors of the same size). The vocabulary is synthetic, so real text will make the keyword index larger.
 - **Latency.** Reports were written on different days and code states. For `S5`, the committed p95 has been 51, 77, 79 and 81 ms. The fresh run gave 50 ms. Differences of this size between stages mean nothing. The p95 of `S6` was partly measured under load. The official run has to happen on an idle machine.
 - **Spotlight.** `B0` and `B1` depend on the system's own index. In a fresh clone, `B0` first scored 0.000 because Spotlight had not finished; the runner now waits for it.
 
@@ -255,4 +258,4 @@ All paths are relative to `eval/public/reports/`.
 | Earlier p95 values of `S5`, 8 | `git log -p -- eval/public/reports/dev_s5-priors.json` |
 | Model sizes | `crates/indexer-core/src/artifacts.rs` |
 
-Without a report file: the failed BM25 change in 5.4 (never committed), in 5.3 the 5 ms for an exact scan and the statement that HNSW was fine for text vectors, the observations on the author's own photo library in 5.4, and the inspection in Section 6.
+Without a report file: the failed BM25 change in 5.4 (never committed), in 5.3 the times for an exact scan and the side test with text vectors, the load test with 50,000 files in 8, the observations on the author's own photo library in 5.4, and the inspection in Section 6.

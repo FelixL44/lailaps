@@ -24,7 +24,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use indexer_core::IndexKey;
-use indexer_os::current_memory_footprint_bytes;
+use indexer_os::{current_memory_footprint_bytes, is_network_path};
 use indexer_search::priors::{
     parse_modality, parse_time, query_place_candidates, time_agreement, QueryModality, TimeHint,
 };
@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 
 use crate::bm25f_fulltext::{
-    extract_corpus_docs, B3FulltextIndex, ExtractedB3Doc, Extraction, FileProcessOutcome, KnownFile, EXTRACTION_VERSION,
+    extract_corpus_docs, read_gently, B3FulltextIndex, ExtractedB3Doc, Extraction, FileProcessOutcome, KnownFile, EXTRACTION_VERSION,
 };
 use crate::dense_text::{
     get_or_load, scope_keys, search_in_scope, usearch_bytes, DenseStageConfig, DenseTextIndex, KnownVectors,
@@ -200,6 +200,8 @@ impl Calibration {
 pub struct HybridBuildMetrics {
     pub indexed_files: usize,
     pub photos_embedded: usize,
+    #[serde(default)]
+    pub ocr_failures: usize,
     pub photo_embed_secs: f64,
     pub photos_per_min: f64,
     pub text_docs_per_min: f64,
@@ -426,6 +428,7 @@ impl HybridIndex {
         let tp = Instant::now();
         let mut seen = HashSet::new();
         let mut photo_keys = Vec::new();
+        let mut unread = HashSet::new();
         let n_photos = photo_paths.len();
         for (i, (b3hash, path)) in photo_paths.into_iter().enumerate() {
             if i % 250 == 0 {
@@ -445,13 +448,20 @@ impl HybridIndex {
                 }
             }
             let encoder = get_or_load(&vision, || SiglipVision::load(workspace_root))?;
-            match encoder.embed_image(Path::new(&path)) {
+            // Often long after the first read, so the file comes over the line again.
+            match read_gently(is_network_path(Path::new(&path)), || encoder.embed_image(Path::new(&path))) {
                 Ok(v) => {
                     photo_index.add(photo_keys.len() as u64, &v)?;
                     photo_keys.push(b3hash);
                 }
-                // Undecodable image (e.g. HEIC): keep it searchable via BM25 metadata only.
-                Err(e) => tracing::warn!("siglip skipped {path}: {e:#}"),
+                // The drive is gone: a copy elsewhere may do, else the next update tries again.
+                Err(_) if std::fs::File::open(&path).is_err() => {
+                    seen.remove(&b3hash);
+                    unread.insert(b3hash);
+                }
+                // Undecodable image (e.g. HEIC on Windows without the Store codec): it stays searchable
+                // via BM25 metadata. No path in the log, file names are private.
+                Err(e) => tracing::warn!("photo without image vector: {e:#}"),
             }
         }
         let photo_embed_secs = tp.elapsed().as_secs_f64().max(1e-6);
@@ -463,6 +473,7 @@ impl HybridIndex {
         let metrics = HybridBuildMetrics {
             indexed_files,
             photos_embedded: photo_keys.len(),
+            ocr_failures: b3.build_metrics().ocr_failures,
             photo_embed_secs,
             photos_per_min: photo_keys.len() as f64 * 60.0 / photo_embed_secs,
             text_docs_per_min: dense.build_metrics().docs_per_min,
@@ -479,6 +490,15 @@ impl HybridIndex {
             let state = (mode, &photo_keys, &meta, &metrics);
             key.write_file(&dir.join("hybrid.json"), &serde_json::to_vec(&state)?)?;
             key.write_file(&dir.join(ROOTS_FILE), &serde_json::to_vec(&canonical_roots)?)?;
+            unread.retain(|hash| !seen.contains(hash));
+            if !unread.is_empty() {
+                let file = dir.join(FILES_FILE);
+                let (version, mut files): (u32, HashMap<String, KnownFile>) = serde_json::from_slice(&key.read_file(&file)?)?;
+                for f in files.values_mut().filter(|f| f.doc.as_ref().is_some_and(|d| unread.contains(&d.content_blake3))) {
+                    f.mtime_ns = 0; // "unknown": read again, but kept while the drive is away
+                }
+                key.write_file(&file, &serde_json::to_vec(&(version, files))?)?;
+            }
         }
 
         Ok(Some(Self {
@@ -523,6 +543,14 @@ impl HybridIndex {
     /// The folders an index was built over.
     pub fn read_roots(dir: &Path, key: &IndexKey) -> Result<Vec<PathBuf>> {
         Ok(serde_json::from_slice(&key.read_file(&dir.join(ROOTS_FILE))?)?)
+    }
+
+    /// Metrics of the build that wrote `dir`, without loading the index.
+    pub fn read_metrics(dir: &Path, key: &IndexKey) -> Result<HybridBuildMetrics> {
+        type Skip = serde::de::IgnoredAny;
+        let (_, _, _, metrics): (Skip, Skip, Skip, HybridBuildMetrics) =
+            serde_json::from_slice(&key.read_file(&dir.join("hybrid.json"))?)?;
+        Ok(metrics)
     }
 
     fn siglip(&self) -> Result<&SiglipText> {
@@ -682,30 +710,31 @@ impl HybridIndex {
         let to_pairs =
             |hits: Vec<SearchResultHit>| hits.into_iter().map(|h| (h.content_blake3, h.score)).collect();
         let allowed = scope.map(|s| &s.allowed);
-        let bm25 = if self.uses(Component::Bm25) {
-            to_pairs(self.b3.search_in(query, CHANNEL_DEPTH, scope.map_or(&[], |s| &s.folders[..]))?)
-        } else {
-            Vec::new()
-        };
-        let dense = if self.uses(Component::Dense) {
-            to_pairs(self.dense.search_in(query, CHANNEL_DEPTH, allowed)?)
-        } else {
-            Vec::new()
-        };
-        let mut photo = Vec::new();
         let small = allowed
             .and_then(|a| scope_keys(a.iter().filter_map(|h| self.photo_key_of.get(h)).map(|&k| k..k + 1)));
-        if self.uses(Component::Photo) && !self.photo_keys.is_empty() && !small.as_ref().is_some_and(Vec::is_empty) {
-            let q = self.siglip()?.embed_text(query)?;
-            let in_scope = |key: u64| allowed.is_none_or(|a| a.contains(&self.photo_keys[key as usize]));
-            let sims = if small.is_some() {
-                search_in_scope(&self.photo_index, &q, PHOTO_SCAN, small.as_deref(), in_scope)?
+        let search_photos = self.uses(Component::Photo) && !self.photo_keys.is_empty() && !small.as_ref().is_some_and(Vec::is_empty);
+        let siglip = if search_photos { Some(self.siglip()?) } else { None };
+        // SigLIP (ONNX, CPU) runs beside the Qwen3 query embedding (llama.cpp, GPU on macOS), which
+        // cannot leave this thread.
+        let (bm25, dense, photo_query) = std::thread::scope(|s| -> Result<_> {
+            let photo_query = siglip.map(|e| s.spawn(move || e.embed_text(query)));
+            let bm25 = if self.uses(Component::Bm25) {
+                to_pairs(self.b3.search_in(query, CHANNEL_DEPTH, scope.map_or(&[], |s| &s.folders[..]))?)
             } else {
-                // Exact, not HNSW: a text query lies far from all image vectors, and the graph walk
-                // then missed the whole true top 5 for every fifth query. 5 ms for 10k photos.
-                let m = self.photo_index.exact_search(&q, PHOTO_SCAN.min(self.photo_keys.len()))?;
-                m.keys.into_iter().zip(m.distances).filter(|(key, _)| in_scope(*key)).map(|(key, d)| (key, 1.0 - d)).collect()
+                Vec::new()
             };
+            let dense = if self.uses(Component::Dense) {
+                to_pairs(self.dense.search_in(query, CHANNEL_DEPTH, allowed)?)
+            } else {
+                Vec::new()
+            };
+            let photo_query = photo_query.map(|t| t.join().expect("SigLIP thread panicked")).transpose()?;
+            Ok((bm25, dense, photo_query))
+        })?;
+        let mut photo = Vec::new();
+        if let Some(q) = photo_query {
+            let in_scope = |key: u64| allowed.is_none_or(|a| a.contains(&self.photo_keys[key as usize]));
+            let sims = search_in_scope(&self.photo_index, &q, PHOTO_SCAN, small.as_deref(), in_scope)?;
             let (text, plain): (Vec<_>, Vec<_>) = sims
                 .into_iter()
                 .map(|(key, s)| (self.photo_keys[key as usize].clone(), s))
@@ -967,6 +996,7 @@ impl Known {
         anyhow::ensure!(old.mode.dense_config().stage_id == mode.dense_config().stage_id, "other text model");
         let undecodable = files
             .values()
+            .filter(|f| f.mtime_ns != 0) // 0: could not be read, so nobody knows
             .filter_map(|f| f.doc.as_ref())
             .filter(|d| (d.was_visual_photo || d.was_dual_doc_photo) && !old.photo_key_of.contains_key(&d.content_blake3))
             .map(|d| d.content_blake3.clone())
@@ -1552,6 +1582,7 @@ mod tests {
         std::fs::write(at("lang.txt"), "Reisebericht Portugal Zugfahrt Küste ".repeat(300)).unwrap();
         photo("rot.png", [220, 20, 20]);
         photo("blau.png", [20, 20, 220]);
+        std::fs::write(at("kaputt.png"), "not an image").unwrap();
 
         let key = IndexKey::ephemeral().unwrap();
         let store = tempfile::tempdir().unwrap();
@@ -1565,7 +1596,8 @@ mod tests {
         let update = |old: &Path, new: &Path| HybridIndex::update(old, &roots, &ws, mode, (new, &key)).unwrap();
         let (v1, v2, full) = (dir("v1"), dir("v2"), dir("full"));
         assert!(update(&dir("leer"), &v1).is_some(), "no old index: full build");
-        assert!(update(&v1, &v2).is_none(), "nothing changed");
+        assert!(update(&v1, &v2).is_none(), "nothing changed, also with a broken image");
+        assert_eq!(HybridIndex::read_metrics(&v1, &key).unwrap().ocr_failures, 1);
         assert!(!v2.join("hybrid.json").exists());
 
         // Same size and mtime but other bytes: only a file that is not read again keeps its old text.
@@ -1615,5 +1647,45 @@ mod tests {
         assert_eq!(rank(&live), expected);
         assert!(live.reload(&dir("leer2"), &key).is_err());
         assert_eq!(rank(&live), expected, "a failed reload keeps the old data");
+    }
+
+    /// The drive goes away after a photo was read but before its image vector was made.
+    #[cfg(unix)]
+    #[test]
+    fn a_photo_lost_before_its_vector_gets_it_later() {
+        use std::os::unix::fs::PermissionsExt;
+        let ws = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if !ws.join("models/qwen3-embedding/Qwen3-Embedding-0.6B-Q8_0.gguf").is_file()
+            || !ws.join("models/siglip2/vision_model_fp16.onnx").is_file()
+        {
+            eprintln!("skipping: models not downloaded");
+            return;
+        }
+        let corpus = tempfile::tempdir().unwrap();
+        let photo = corpus.path().join("blau.png");
+        image::RgbImage::from_pixel(64, 64, image::Rgb([20, 20, 220])).save(&photo).unwrap();
+        std::fs::write(corpus.path().join("miete.txt"), "Mietvertrag Wohnung Lissabon").unwrap();
+        let mode = |m| std::fs::set_permissions(&photo, std::fs::Permissions::from_mode(m)).unwrap();
+        let key = IndexKey::ephemeral().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let update = |old: &str, new: &str| {
+            let (old, new) = (store.path().join(old), store.path().join(new));
+            std::fs::create_dir_all(&new).unwrap();
+            HybridIndex::update(&old, &[corpus.path().to_path_buf()], &ws, HybridMode::PriorsEvent, (&new, &key)).unwrap()
+        };
+        std::thread::scope(|s| {
+            // This file is written between the two steps; loading the text model then takes a while.
+            s.spawn(|| {
+                while !store.path().join("v1").join(FILES_FILE).exists() {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                mode(0o000);
+            });
+            assert_eq!(update("none", "v1").unwrap().build_metrics().photos_embedded, 0);
+        });
+        assert!(update("v1", "v2").is_none(), "still unreadable: kept, no endless updates");
+        mode(0o600);
+        assert_eq!(update("v1", "v2").unwrap().build_metrics().photos_embedded, 1);
+        assert!(update("v2", "v3").is_none());
     }
 }

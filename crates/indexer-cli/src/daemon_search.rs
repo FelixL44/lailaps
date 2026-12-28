@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 use base64::Engine as _;
@@ -40,16 +41,21 @@ pub enum Job {
     Reload,
     /// Indexed folders that cannot be reached right now (unplugged or network drive).
     Offline(Vec<PathBuf>),
+    /// Frees the index and its models and ends the thread; waiting jobs get no answer.
+    Stop,
 }
 
 /// Starts the search thread. The index owns llama.cpp/ONNX sessions, so it stays on this one
 /// thread; jobs queue up, and a job overtaken by a newer `request_id` in the queue is skipped
 /// (the user has typed on). A running search is not interrupted.
-pub fn spawn_search_worker(index_dir: PathBuf, workspace_root: PathBuf, key: IndexKey) -> mpsc::Sender<Job> {
+///
+/// Send [`Job::Stop`] and join the thread before the process ends: ggml aborts in `exit()` while a
+/// Metal model is still loaded.
+pub fn spawn_search_worker(index_dir: PathBuf, workspace_root: PathBuf, key: IndexKey) -> (mpsc::Sender<Job>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel::<Job>();
     let key = Arc::new(key);
     let thumbs = Thumbs::spawn(index_dir.join("thumbs"), Arc::clone(&key));
-    std::thread::spawn(move || {
+    let worker = std::thread::spawn(move || {
         let t = Instant::now();
         let mut loaded = HybridIndex::open(&index_dir, &workspace_root, &key);
         match &loaded {
@@ -60,17 +66,21 @@ pub fn spawn_search_worker(index_dir: PathBuf, workspace_root: PathBuf, key: Ind
         while let Ok(first) = rx.recv() {
             let mut batch = vec![first];
             batch.extend(rx.try_iter());
+            if batch.iter().any(|j| matches!(j, Job::Stop)) {
+                return;
+            }
             let newest = batch
                 .iter()
                 .filter_map(|j| match j {
                     Job::Search(s) => Some(s.request_id),
-                    Job::Folders { .. } | Job::Reload | Job::Offline(_) => None,
+                    Job::Folders { .. } | Job::Reload | Job::Offline(_) | Job::Stop => None,
                 })
                 .max()
                 .unwrap_or(0);
             for job in batch {
                 let job = match job {
                     Job::Search(s) => s,
+                    Job::Stop => return,
                     Job::Offline(folders) => {
                         offline = folders;
                         continue;
@@ -114,7 +124,7 @@ pub fn spawn_search_worker(index_dir: PathBuf, workspace_root: PathBuf, key: Ind
             }
         }
     });
-    tx
+    (tx, worker)
 }
 
 /// `0` is "no id" (e.g. a scripted client) and is never skipped.
@@ -175,7 +185,7 @@ impl Thumbs {
     fn get(&self, hash: &str, src: &Path, reachable: bool) -> Option<String> {
         let dst = self.dir.join(format!("{hash}.thumb"));
         match self.key.read_file(&dst) {
-            Ok(jpeg) => Some(format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(jpeg))),
+            Ok(jpeg) => Some(format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(&*jpeg))),
             Err(_) => {
                 // A failed source is not tried again, so do not queue one that is only unplugged.
                 if reachable {
@@ -341,6 +351,7 @@ fn capitalize(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use indexer_ingest::HybridMode;
 
     #[test]
     fn hit_and_prior_mapping() {
@@ -425,5 +436,52 @@ mod tests {
         assert!(image::load_from_memory(&on_disk).is_err() && !on_disk.starts_with(&[0xFF, 0xD8]), "plaintext JPEG on disk");
         assert!(!cache.join("legacy.jpg").exists());
         assert_eq!(thumbs.get("h2", &dir.path().join("gone.jpg"), true), None, "undecodable stays without thumbnail");
+    }
+
+    /// ggml aborts in `exit()` while a Metal model is still loaded, so this needs a real process end:
+    /// the test runs itself again as a child (skipped if `setup` has not run).
+    #[test]
+    fn process_ends_cleanly_with_loaded_models() {
+        const CHILD: &str = "INDEXER_PUR_TEST_EXIT_CHILD";
+        let ws = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if !ws.join("models/qwen3-embedding/Qwen3-Embedding-0.6B-Q8_0.gguf").is_file()
+            || !ws.join("models/siglip2/text_model_int8.onnx").is_file()
+        {
+            eprintln!("skipping: models not downloaded");
+            return;
+        }
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "daemon_search::tests::process_ends_cleanly_with_loaded_models", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}: {}", out.status, String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let corpus = tempfile::tempdir().unwrap();
+        std::fs::write(corpus.path().join("miete.txt"), "Mietvertrag Wohnung Lissabon").unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let key = IndexKey::ephemeral().unwrap();
+        let roots = [corpus.path().to_path_buf()];
+        HybridIndex::build_for_roots(&roots, &ws, HybridMode::PriorsEvent, Some((store.path(), &key))).unwrap();
+
+        let (jobs, worker) = spawn_search_worker(store.path().into(), ws, key);
+        // The folder watcher holds a sender until the process is gone.
+        std::mem::forget(jobs.clone());
+        let search = || {
+            let (reply, answer) = oneshot::channel();
+            let (query, scope) = ("Mietvertrag".into(), Vec::new());
+            jobs.send(Job::Search(SearchJob { query, limit: 5, request_id: 0, scope, disabled_priors: Vec::new(), reply })).ok().unwrap();
+            answer
+        };
+        let resp = search().blocking_recv().unwrap();
+        assert!(matches!(&resp, IpcResponse::SearchResults { hits, .. } if hits.len() == 1), "{resp:?}");
+
+        let _running = search();
+        let t = Instant::now();
+        jobs.send(Job::Stop).ok().unwrap();
+        worker.join().unwrap();
+        assert!(t.elapsed().as_secs() < 5, "the app kills a daemon that takes longer");
     }
 }

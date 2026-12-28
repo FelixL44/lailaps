@@ -22,3 +22,7 @@ pub use storage::{
     ContentBlobInput, EncryptedStore, FileRecordInput, QueueBreakdown, QueueJobRecord, QueuePass,
     QueueStage, QueueStatus, StoreStats,
 };
+
+/// Start of the last line `indexer-pur build` prints when text recognition failed; the count follows.
+/// The app reads it.
+pub const OCR_FAILED_PREFIX: &str = "Text recognition failed for ";

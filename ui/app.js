@@ -26,7 +26,7 @@
   const S = {
     scopes: [], disabled: new Set(), sel: 0, nav: [], userNav: false, last: null, error: null,
     reqId: 0, folderSeq: 0, sugg: [],
-    pins: new Map(), recent: [], homeLoaded: false,
+    pins: new Map(), recent: [], homeLoaded: false, looking: null,
   };
   const scopePaths = () => S.scopes.flatMap(sc => sc.paths);
 
@@ -235,7 +235,12 @@
     body.querySelectorAll('[data-n]').forEach(el => {
       el.onclick = () => { S.sel = +el.dataset.n; S.userNav = true; render(); };
       el.ondblclick = () => act('open');
-      el.ondragstart = e => e.dataTransfer.setData('text/plain', S.nav[+el.dataset.n].abs_path);
+      el.ondragstart = e => {
+        e.preventDefault(); // the page can only drag text; the shell drags the file
+        const h = S.nav[+el.dataset.n];
+        B.drag(h.abs_path).then(() => { if (B.isMock) toast('Würde als Datei ziehen: ' + h.filename); },
+          err => toast(/^Die Datei liegt/.test(err) ? err : 'Konnte ' + h.filename + ' nicht ziehen. Wurde die Datei verschoben?'));
+      };
     });
     body.querySelectorAll('.prior button').forEach(b => b.onclick = () => {
       const k = b.dataset.k; S.disabled.has(k) ? S.disabled.delete(k) : S.disabled.add(k); update(true); q.focus();
@@ -281,12 +286,16 @@
     }
   }
   function quickLook() {
-    const h = S.nav[S.sel]; if (!h) return;
-    B.preview(h.abs_path).then(url => { if (B.isMock || !MAC) showPreview(h, url); },
+    const h = S.nav[S.sel]; if (!h || h === S.looking) return;
+    S.looking = h;
+    if (!MAC && h.modality === 'pdf') toast('Vorschau wird geladen …'); // Windows takes a second or two to draw the page
+    B.preview(h.abs_path).finally(() => { if (S.looking === h) S.looking = null; }).then(
+      url => { if ((B.isMock || !MAC) && S.nav[S.sel] === h) showPreview(h, url); }, // not over a newer selection
       err => toast(/^Die Datei liegt/.test(err) ? err : 'Keine Vorschau für ' + h.filename + '. Wurde die Datei verschoben?'));
   }
   function showPreview(h, url) {
     if (qlOpen()) return;
+    document.querySelectorAll('.toast').forEach(t => t.remove());
     const ql = document.createElement('div'); ql.className = 'ql';
     ql.innerHTML = `<div class="card" role="dialog" aria-label="Vorschau"><header>${esc(h.filename)}<span>Leertaste oder Esc schließt</span></header><div class="content">${
       url || (h.modality === 'photo' && h.thumbnail_path) ? `<img src="${url || thumb(h)}" alt="">`

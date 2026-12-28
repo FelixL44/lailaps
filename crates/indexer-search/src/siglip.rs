@@ -9,7 +9,7 @@
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageDecoder, ImageReader};
 use ort::session::Session;
@@ -95,14 +95,13 @@ impl SiglipVision {
     }
 
     pub fn embed_image(&self, path: &Path) -> Result<Vec<f32>> {
-        // `image` crate first (deterministic across OSes); ImageIO fallback for HEIC/HEIF etc.
+        // `image` crate first (deterministic across OSes); OS decoder (ImageIO, WIC) for HEIC/HEIF etc.
         let rgb: Vec<u8> = match open_upright(path) {
             Ok(img) => img
                 .resize_exact(IMAGE_SIZE, IMAGE_SIZE, FilterType::Triangle)
                 .to_rgb8()
                 .into_raw(),
-            Err(_) => indexer_os::decode_image_rgb_square(path, IMAGE_SIZE)
-                .with_context(|| format!("decode {}", path.display()))?,
+            Err(_) => indexer_os::decode_image_rgb_square(path, IMAGE_SIZE)?,
         };
         let plane = (IMAGE_SIZE * IMAGE_SIZE) as usize;
         let mut chw = vec![0f32; 3 * plane];

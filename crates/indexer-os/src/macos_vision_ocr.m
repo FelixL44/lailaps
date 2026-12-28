@@ -40,10 +40,12 @@ static NSUInteger count_fast_text_boxes(CGImageRef cgImg) {
     req.recognitionLevel = VNRequestTextRecognitionLevelFast;
     req.usesLanguageCorrection = NO;
     VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:cgImg options:@{}];
-    [handler performRequests:@[req] error:nil];
+    // A failed gate says nothing about text: let the accurate pass decide.
+    if (![handler performRequests:@[req] error:nil]) return 1;
     return count;
 }
 
+/// `nil` if Vision itself failed; an image without text is `@""`.
 static NSString *recognize_accurate_cgimage(CGImageRef cgImg, float *out_mean_conf) {
     if (!cgImg) {
         if (out_mean_conf) *out_mean_conf = 0.0f;
@@ -73,7 +75,7 @@ static NSString *recognize_accurate_cgimage(CGImageRef cgImg, float *out_mean_co
     req.recognitionLanguages = @[@"de-DE", @"en-US", @"es-ES", @"pt-BR"];
 
     VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:cgImg options:@{}];
-    [handler performRequests:@[req] error:nil];
+    if (![handler performRequests:@[req] error:nil]) return nil;
 
     if (out_mean_conf) {
         *out_mean_conf = (obs_count > 0) ? (float)(total_conf / (double)obs_count) : 0.0f;
@@ -83,7 +85,8 @@ static NSString *recognize_accurate_cgimage(CGImageRef cgImg, float *out_mean_co
 
 /// Two-tier image OCR: Fast gate (~2–10 ms) skips text-free visual photos immediately;
 /// escalates to Accurate multilingual recognition (DE/EN/ES/PT) whenever text is detected.
-/// Returns a heap-allocated UTF-8 C string (free via `indexer_macos_free_cstring`), or NULL on IO error.
+/// Returns a heap-allocated UTF-8 C string (free via `indexer_macos_free_cstring`), or NULL if the
+/// image cannot be decoded or Vision fails.
 char *indexer_macos_vision_ocr_image(
     const char *utf8_path,
     int use_fast_gate,
@@ -101,7 +104,9 @@ char *indexer_macos_vision_ocr_image(
         CFRelease(src);
         if (!cgImg) return NULL;
 
-        if (use_fast_gate && count_fast_text_boxes(cgImg) == 0) {
+        // Vision refuses images under 3 px, which hold no text anyway.
+        BOOL tiny = CGImageGetWidth(cgImg) < 3 || CGImageGetHeight(cgImg) < 3;
+        if (tiny || (use_fast_gate && count_fast_text_boxes(cgImg) == 0)) {
             CGImageRelease(cgImg);
             if (out_confidence) *out_confidence = 0.0f;
             return dup_nsstring_utf8(@"");
@@ -110,6 +115,7 @@ char *indexer_macos_vision_ocr_image(
         float conf = 0.0f;
         NSString *text = recognize_accurate_cgimage(cgImg, &conf);
         CGImageRelease(cgImg);
+        if (!text) return NULL;
         if (out_confidence) *out_confidence = conf;
         return dup_nsstring_utf8(text);
     }
@@ -127,7 +133,7 @@ char *indexer_macos_vision_ocr_pdf_page(
         if (!nsPath) return NULL;
         NSURL *url = [NSURL fileURLWithPath:nsPath];
         PDFDocument *doc = [[PDFDocument alloc] initWithURL:url];
-        if (!doc) return NULL;
+        if (!doc || doc.isLocked) return NULL; // locked: a password is needed to see the pages
 
         NSUInteger idx = (NSUInteger)(page_number_1based - 1);
         if (idx >= doc.pageCount) {
@@ -147,6 +153,7 @@ char *indexer_macos_vision_ocr_pdf_page(
 
         float conf = 0.0f;
         NSString *text = recognize_accurate_cgimage(cgImg, &conf);
+        if (!text) return NULL;
         if (out_confidence) *out_confidence = conf;
         return dup_nsstring_utf8(text);
     }

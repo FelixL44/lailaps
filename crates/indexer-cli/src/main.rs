@@ -12,7 +12,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use indexer_core::{
     compute_blake3_hex, enforce_offline_runtime, verify_all_artifacts, verify_ciphertext_on_disk,
     verify_offline_env, ChunkInput, ContentBlobInput, EncryptedStore, FileRecordInput, IndexKey,
-    RuntimePaths, PINNED_ARTIFACTS,
+    RuntimePaths, OCR_FAILED_PREFIX, PINNED_ARTIFACTS,
 };
 use indexer_eval::{
     load_queries_jsonl, render_markdown_report, run_evaluation, CorpusHashIndex, EvalQuery,
@@ -450,16 +450,16 @@ async fn run_daemon(
     );
 
     // With --ephemeral-key the index key is throwaway too, so a real index will not open.
-    let search_jobs = daemon_search::spawn_search_worker(
+    let (search_jobs, search_worker) = daemon_search::spawn_search_worker(
         paths.index_dir.join(SEARCH_INDEX_DIR),
         paths.root_dir.clone(),
         IndexKey::derive(&master_key),
     );
-    if !ephemeral_key {
-        live_update::spawn(paths, SEARCH_INDEX_DIR, IndexKey::derive(&master_key), search_jobs.clone());
-    }
+    let update = (!ephemeral_key)
+        .then(|| live_update::spawn(paths, SEARCH_INDEX_DIR, IndexKey::derive(&master_key), search_jobs.clone()));
+    let stop_jobs = search_jobs.clone();
     let ep_for_status = endpoint.clone();
-    serve_local_ipc(&endpoint, shutdown_tx, shutdown_rx, move |req| {
+    let served = serve_local_ipc(&endpoint, shutdown_tx, shutdown_rx, move |req| {
         let store = Arc::clone(&store);
         let search_jobs = search_jobs.clone();
         let ep = ep_for_status.clone();
@@ -523,7 +523,14 @@ async fn run_daemon(
             }
         }
     })
-    .await
+    .await;
+    if let Some(update) = update {
+        update.stop_for_good();
+    }
+    // Also after an error: the models must be freed before the process ends.
+    let _ = stop_jobs.send(daemon_search::Job::Stop);
+    let _ = search_worker.join();
+    served
 }
 
 async fn run_status(
@@ -564,10 +571,10 @@ async fn run_status(
 }
 
 async fn run_sandbox_selftest(paths: &RuntimePaths, expect_network_blocked: bool) -> Result<()> {
-    println!("==> [1/5] Verifying strict offline runtime environment variables...");
+    println!("==> [1/6] Verifying strict offline runtime environment variables...");
     verify_offline_env()?;
 
-    println!("==> [2/5] Verifying all SHA-256-pinned model & GeoNames artifacts offline...");
+    println!("==> [2/6] Verifying all SHA-256-pinned model & GeoNames artifacts offline...");
     let checks = verify_all_artifacts(&paths.root_dir)?;
     for c in &checks {
         if !c.status.is_verified() {
@@ -580,7 +587,7 @@ async fn run_sandbox_selftest(paths: &RuntimePaths, expect_network_blocked: bool
         PINNED_ARTIFACTS.len()
     );
 
-    println!("==> [3/5] Exercising OS adapters (ProvenanceReader, background QoS, SQLCipher)...");
+    println!("==> [3/6] Exercising OS adapters (ProvenanceReader, background QoS, SQLCipher)...");
     enter_background_indexing_mode()?;
 
     let tmp = tempfile::Builder::new()
@@ -641,7 +648,7 @@ async fn run_sandbox_selftest(paths: &RuntimePaths, expect_network_blocked: bool
     verify_ciphertext_on_disk(&db_path, &[secret_marker.as_bytes(), b"udg.mx"])?;
     println!("          SQLCipher ({cipher_ver}) AES-256 encryption at rest verified.");
 
-    println!("==> [4/5] Verifying local IPC roundtrip (0600 Unix Domain Socket / Named Pipe)...");
+    println!("==> [4/6] Verifying local IPC roundtrip (0600 Unix Domain Socket / Named Pipe)...");
     #[cfg(unix)]
     let endpoint = tmp.path().join("priv").join("ipc.sock").to_string_lossy().into_owned();
     #[cfg(windows)]
@@ -707,7 +714,7 @@ async fn run_sandbox_selftest(paths: &RuntimePaths, expect_network_blocked: bool
         status.store.total_files, mem_mib
     );
 
-    println!("==> [5/5] Checking outbound network isolation...");
+    println!("==> [5/6] Checking outbound network isolation...");
     if expect_network_blocked {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443);
         match TcpStream::connect_timeout(&addr, Duration::from_millis(400)) {
@@ -724,7 +731,33 @@ async fn run_sandbox_selftest(paths: &RuntimePaths, expect_network_blocked: bool
         println!("          Skipped active outbound socket probe (pass --expect-network-blocked under sandbox-exec).");
     }
 
+    println!("==> [6/6] Indexing and searching a small synthetic corpus with the real models...");
+    selftest_search(paths, tmp.path())?;
+
     println!("==> SANDBOX SELFTEST PASSED.");
+    Ok(())
+}
+
+/// Builds, reopens and searches an index below `tmp`. The queries share no word with the files, so
+/// only the text and image models can find them.
+fn selftest_search(paths: &RuntimePaths, tmp: &std::path::Path) -> Result<()> {
+    let (corpus, index) = (tmp.join("corpus"), tmp.join("index"));
+    std::fs::create_dir(&corpus)?;
+    std::fs::create_dir(&index)?;
+    std::fs::write(corpus.join("notiz_1.txt"), "Mietvertrag Wohnung Lissabon, Kaution 1200 Euro")?;
+    std::fs::write(corpus.join("notiz_2.txt"), "Apfelkuchen mit Zimt und Streuseln backen")?;
+    // The app icon stands in for a photo: a white magnifying glass on blue, without text.
+    std::fs::write(corpus.join("bild_1.png"), include_bytes!("../../indexer-app/icons/icon.png"))?;
+
+    let key = IndexKey::ephemeral()?;
+    HybridIndex::build_for_roots(&[corpus], &paths.root_dir, HybridMode::PriorsEvent, Some((&index, &key)))?;
+    let idx = HybridIndex::open(&index, &paths.root_dir, &key)?;
+    for (query, expected) in [("lease contract Lisbon flat", "notiz_1.txt"), ("a magnifying glass", "bild_1.png")] {
+        let hits = idx.search(query, 3)?;
+        let found = hits.first().map(|h| h.filename.as_str());
+        anyhow::ensure!(found == Some(expected), "Search for '{query}' returned {found:?} first instead of {expected}");
+        println!("          '{query}' -> {expected}");
+    }
     Ok(())
 }
 
@@ -1109,6 +1142,7 @@ fn run_build_cmd(paths: &RuntimePaths, roots: &[PathBuf], full: bool, refresh: b
     else {
         std::fs::remove_dir_all(&tmp_dir)?;
         println!("Nothing changed, the index is up to date.");
+        print_ocr_failures(HybridIndex::read_metrics(&final_dir, &key)?.ocr_failures);
         return Ok(());
     };
     let m = idx.build_metrics().clone();
@@ -1132,7 +1166,15 @@ fn run_build_cmd(paths: &RuntimePaths, roots: &[PathBuf], full: bool, refresh: b
         m.index_disk_bytes as f64 / 1048576.0,
         final_dir.display()
     );
+    print_ocr_failures(m.ocr_failures);
     Ok(())
+}
+
+/// Only the count: file names are private.
+fn print_ocr_failures(n: usize) {
+    if n > 0 {
+        println!("{OCR_FAILED_PREFIX}{n} image(s)/PDF(s): not findable by their scanned text. `build --full` tries again.");
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

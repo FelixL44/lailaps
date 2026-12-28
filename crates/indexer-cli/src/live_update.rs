@@ -5,8 +5,8 @@
 //! daemon gives back to the system that way, and a crash in a file parser cannot take the search down.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::process::{Child, Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use indexer_core::{IndexKey, RuntimePaths};
@@ -25,14 +25,50 @@ const MIN_GAP: Duration = Duration::from_secs(30);
 const DRIVE_CHECK: Duration = Duration::from_secs(15);
 const NETWORK_REREAD: Duration = Duration::from_secs(15 * 60);
 
-pub fn spawn(paths: &RuntimePaths, index_name: &str, key: IndexKey, jobs: mpsc::Sender<Job>) {
+/// The update that is running right now, if any.
+#[derive(Clone, Default)]
+pub struct Update(Arc<Mutex<Option<Child>>>);
+
+impl Update {
+    /// Ends a running update and lets no new one start, for a daemon that is about to exit: left
+    /// alone, it would block the next `build`. The old index stays in place.
+    pub fn stop_for_good(&self) {
+        let Ok(mut running) = self.0.lock() else { return };
+        if let Some(child) = running.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        std::mem::forget(running); // still locked, so `run` waits until the process is gone
+    }
+
+    /// Runs `cmd` to its end; `true` if it succeeded.
+    fn run(&self, cmd: &mut Command) -> anyhow::Result<bool> {
+        let mut running = self.0.lock().expect("update lock");
+        *running = Some(cmd.spawn()?);
+        loop {
+            let status = running.as_mut().expect("set above").try_wait()?;
+            if let Some(status) = status {
+                *running = None;
+                return Ok(status.success());
+            }
+            drop(running);
+            std::thread::sleep(Duration::from_millis(200));
+            running = self.0.lock().expect("update lock");
+        }
+    }
+}
+
+pub fn spawn(paths: &RuntimePaths, index_name: &str, key: IndexKey, jobs: mpsc::Sender<Job>) -> Update {
+    let update = Update::default();
+    let for_thread = update.clone();
     let root_dir = paths.root_dir.clone();
     let private_dir = paths.index_dir.clone();
     let index_dir = paths.index_dir.join(index_name);
-    std::thread::spawn(move || watch(&root_dir, &private_dir, &index_dir, &key, &jobs));
+    std::thread::spawn(move || watch(&root_dir, &private_dir, &index_dir, &key, &jobs, &for_thread));
+    update
 }
 
-fn watch(root_dir: &Path, private_dir: &Path, index_dir: &Path, key: &IndexKey, jobs: &mpsc::Sender<Job>) {
+fn watch(root_dir: &Path, private_dir: &Path, index_dir: &Path, key: &IndexKey, jobs: &mpsc::Sender<Job>, update: &Update) {
     let mut version = index_version(index_dir);
     let mut watched: Option<(Vec<PathBuf>, Option<Events>)> = None;
     let mut pending = Pending::default();
@@ -94,7 +130,7 @@ fn watch(root_dir: &Path, private_dir: &Path, index_dir: &Path, key: &IndexKey, 
         if pending.is_due(Instant::now(), last_update) {
             pending = Pending::default();
             let t = Instant::now();
-            match refresh(root_dir) {
+            match refresh(root_dir, update) {
                 Ok(true) => tracing::info!("index update took {} s", t.elapsed().as_secs()),
                 Ok(false) => tracing::warn!("index update failed; the next change tries again"),
                 Err(e) => tracing::warn!("index update could not start: {e:#}"),
@@ -155,7 +191,7 @@ fn concerns_index(e: &FsChangeEvent, roots: &[PathBuf], private_dir: &Path) -> b
     !e.path.ancestors().skip(1).take_while(|a| *a != root).any(should_prune_directory)
 }
 
-fn refresh(root_dir: &Path) -> anyhow::Result<bool> {
+fn refresh(root_dir: &Path, update: &Update) -> anyhow::Result<bool> {
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.arg("--root").arg(root_dir).args(["build", "--refresh"]);
     cmd.stdin(Stdio::null()).stdout(Stdio::null());
@@ -164,12 +200,32 @@ fn refresh(root_dir: &Path) -> anyhow::Result<bool> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    Ok(cmd.status()?.success())
+    update.run(&mut cmd)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stopping_daemon_ends_its_running_update() {
+        let update = Update::default();
+        assert!(update.run(&mut Command::new("true")).unwrap());
+        assert!(!update.run(&mut Command::new("false")).unwrap());
+
+        let worker = update.clone();
+        std::thread::spawn(move || worker.run(Command::new("sleep").arg("60")));
+        let pid = loop {
+            if let Some(child) = update.0.lock().unwrap().as_ref() {
+                break child.id();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        update.stop_for_good();
+        assert!(!Command::new("kill").args(["-0", &pid.to_string()]).stderr(Stdio::null()).status().unwrap().success());
+        assert!(update.0.try_lock().is_err(), "no new update can start");
+    }
 
     #[test]
     fn only_changes_the_crawler_would_see_count() {

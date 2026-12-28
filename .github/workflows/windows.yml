@@ -1,5 +1,6 @@
-# Windows x86_64 (MSVC) build + smoke tests (FEL-203 / FEL-231).
-# No secrets, read-only token, actions pinned by commit SHA. Models are never downloaded here.
+# Windows x86_64 (MSVC): build, installer, real search over a synthetic corpus, tests (FEL-203 / FEL-231).
+# No secrets, read-only token, actions pinned by commit SHA. The models come from `indexer-pur setup`
+# (pinned hashes) and are cached; build and search themselves run offline.
 name: windows
 
 on:
@@ -158,6 +159,47 @@ jobs:
           path: target/${{ env.TARGET }}/release/bundle/nsis/*-setup.exe
           if-no-files-found: error
           retention-days: 14
+
+      # ---- Real search (FEL-203). After the installer, so a failure here does not cost the artifact ----
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: models
+        if: ${{ !cancelled() }}
+        with:
+          path: models
+          key: models-${{ hashFiles('crates/indexer-core/src/artifacts.rs') }}
+
+      - name: Models and test corpus
+        id: setup
+        if: ${{ !cancelled() }}
+        run: |
+          rel=target/$TARGET/release
+          mkdir -p "$rel/deps"
+          # The DLLs we ship, for the exe and for the test binaries, not whatever is in System32.
+          for d in "$rel" "$rel/deps"; do cp crates/indexer-app/win-bundle/dlls/*.dll "$d/"; done
+          "$rel/indexer-pur.exe" setup # also checks the hashes of cached files
+          python -m pip install --quiet uv==0.13.4
+          # eval/public is where the model tests look for their photo.
+          python -m uv run --frozen --no-dev --project eval --python 3.12 python eval/make_messy_corpus.py --target-files 220
+
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && steps.models.outputs.cache-hit != 'true' }}
+        with:
+          path: models
+          key: ${{ steps.models.outputs.cache-primary-key }}
+
+      - name: Index, search, update and stop for real
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        timeout-minutes: 30
+        env:
+          PYTHONUTF8: 1
+          PYTHONUNBUFFERED: 1
+        run: python -m uv run --frozen --no-dev --project eval --python 3.12 python eval/check_windows_search.py "target/$TARGET/release/indexer-pur.exe" eval/public
+
+      - name: Tests (indexer-ingest, indexer-search, indexer-eval, indexer-cli)
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }} # without the models they would skip silently
+        run: |
+          cargo test --release --locked --no-fail-fast --target "$TARGET" \
+            -p indexer-ingest -p indexer-search -p indexer-eval -p indexer-cli -- --show-output --test-threads=1 # one model at a time
 
       - name: Tests (indexer-app)
         if: ${{ !cancelled() }} # last, so a test failure does not hide the installer result

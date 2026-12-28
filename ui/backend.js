@@ -27,8 +27,10 @@
     thumbUrl: p => p.startsWith('mock-thumb:') ? root.IndexerMock.thumbUrl(p.slice(11)) : p.startsWith('data:image/') ? p : '',
     open: path => tauri ? tauri.core.invoke('open_path', { path }) : Promise.resolve(),
     reveal: path => tauri ? tauri.core.invoke('reveal_path', { path }) : Promise.resolve(),
-    // A picture to draw, or null: macOS shows its own Quick Look window, other systems have no picture.
+    // A picture to draw, or null: macOS shows its own Quick Look window, elsewhere a photo or the first page of a PDF.
     preview: path => tauri ? tauri.core.invoke('preview_path', { path }) : Promise.resolve(null),
+    // The shell starts the system's own file drag while the mouse button is still down.
+    drag: path => tauri ? tauri.core.invoke('drag_path', { path }) : Promise.resolve(),
     // Pins and history; the shell keeps them encrypted next to the index.
     loadHome: () => tauri ? tauri.core.invoke('load_home') : Promise.resolve({ pins: root.IndexerMock.examplePins(), recent: [] }),
     saveHome: home => tauri ? tauri.core.invoke('save_home', { home }) : Promise.resolve(),
