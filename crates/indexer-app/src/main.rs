@@ -58,6 +58,7 @@ const WIDTH: f64 = 720.0;
 /// Height of the bare search field; the page asks for more once it has something to show.
 const MIN_HEIGHT: f64 = 62.0;
 const MAX_HEIGHT: f64 = 640.0;
+const RADIUS: f64 = 18.0; // same as in style.css
 const GEONAMES_GZ: &str = "assets/geonames/cities15000_enriched.tsv.gz";
 
 /// Never opened or revealed, even when the daemon returns them as hits.
@@ -285,6 +286,23 @@ fn toggle_window(app: &AppHandle) {
         Some(w) if w.is_focused().unwrap_or(false) => hide_window(app.clone()),
         _ => show_window(app),
     }
+}
+
+/// Cuts the window content to the round shape. The active Liquid Glass draws its own shadow into the
+/// corners, and macOS would then give the whole window a square edge.
+#[cfg(target_os = "macos")]
+fn round_corners(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    use objc2::{msg_send, runtime::AnyObject};
+    let window = window.ns_window()? as *mut AnyObject;
+    // SAFETY: a live NSWindow, called on the main thread (from `setup`); messages to nil do nothing.
+    unsafe {
+        let view: *mut AnyObject = msg_send![window, contentView];
+        let () = msg_send![view, setWantsLayer: true];
+        let layer: *mut AnyObject = msg_send![view, layer];
+        let () = msg_send![layer, setCornerRadius: RADIUS];
+        let () = msg_send![layer, setMasksToBounds: true];
+    }
+    Ok(())
 }
 
 /// Centred in the upper third of the screen that has the mouse pointer.
@@ -727,9 +745,13 @@ fn main() {
                 .transparent(true)
                 .effects(
                     EffectsBuilder::new()
-                        .effects([Effect::Popover, Effect::Acrylic]) // each system takes the one it knows
+                        .effects([
+                            Effect::LiquidGlassRegular, // macOS 26 and newer
+                            Effect::Popover,            // older macOS
+                            Effect::Acrylic,            // Windows
+                        ])
                         .state(EffectState::Active)
-                        .radius(18.0)
+                        .radius(RADIUS)
                         .build(),
                 )
                 // Only the bundled UI; any other URL (a link, a redirect) is refused.
@@ -737,6 +759,8 @@ fn main() {
                 .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
                 .on_page_load(|w, _| push_status(w.app_handle()))
                 .build()?;
+            #[cfg(target_os = "macos")]
+            round_corners(&window)?;
             let handle = app.handle().clone();
             window.on_window_event(move |ev| match ev {
                 WindowEvent::Focused(false) => on_focus_lost(&handle),

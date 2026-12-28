@@ -200,6 +200,10 @@ body.app { background: transparent; padding: 0; overflow: hidden; }
 body.app .desk { padding-block: 0; }
 body.app .panel { width: 100%; border: 0; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
 body.app.mac .panel { background: transparent; }
+/* Liquid Glass lets the desktop through: a thin veil and stronger greys keep small text readable.
+   It fills the window, not the panel, so it never lags behind the glass while the window resizes. */
+body.app.mac { --muted: color-mix(in srgb, var(--fg) 78%, transparent); --faint: var(--muted); }
+body.app.mac::before { content: ""; position: fixed; inset: 0; z-index: -1; border-radius: 18px; background: color-mix(in srgb, var(--glass) 55%, transparent); }
 body.app .toast { bottom: 12px; }
 .muted { color: var(--muted); }
 .helper code { font-family: var(--mono); }
