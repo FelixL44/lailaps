@@ -402,14 +402,15 @@ pub fn decode_image_rgb_square(path: &Path, size: u32) -> Result<Vec<u8>> {
 #[cfg(target_os = "windows")]
 pub fn decode_image_rgb_square(path: &Path, size: u32) -> Result<Vec<u8>> {
     use windows::core::HRESULT;
-    use windows::Win32::Foundation::WINCODEC_ERR_COMPONENTNOTFOUND;
+    use windows::Win32::Foundation::{WINCODEC_ERR_COMPONENTINITIALIZEFAILURE, WINCODEC_ERR_COMPONENTNOTFOUND};
     /// The HEIF extension is there but the HEVC one is not (`mferror.h`).
     const MF_E_TOPO_CODEC_NOT_FOUND: HRESULT = HRESULT(0xC00D_5212_u32 as i32);
 
     let file = std::fs::File::open(path).context("Could not open the image")?;
     wic_decode_rgb_square(&file, size).map_err(|e| match e.code() {
         // Only the code, no path and no system message: file names must not end up in logs.
-        WINCODEC_ERR_COMPONENTNOTFOUND | MF_E_TOPO_CODEC_NOT_FOUND => anyhow::anyhow!(
+        // The second one is what Windows Server on the GitHub runner answers for a HEIC.
+        WINCODEC_ERR_COMPONENTNOTFOUND | WINCODEC_ERR_COMPONENTINITIALIZEFAILURE | MF_E_TOPO_CODEC_NOT_FOUND => anyhow::anyhow!(
             "no installed Windows codec reads this image ({}); HEIC needs \"HEIF Image Extensions\" and \
              \"HEVC Video Extensions\" from the Microsoft Store",
             e.code()
