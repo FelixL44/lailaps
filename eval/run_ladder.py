@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path
 
 from compare_reports import render_comparison_markdown
+from personal_tools import PRUNED_DIRS
 
 REPO = Path(__file__).resolve().parent.parent
 BINARY = REPO / "target/release" / ("indexer-pur.exe" if sys.platform == "win32" else "indexer-pur")
@@ -72,23 +75,38 @@ def check_test_run(out_dirs: list[Path], confirm: str, resume: bool, commit: str
             raise SystemExit(f"REFUSED: the interrupted run used commit {started[:8]}, this is {commit[:8]}.")
 
 
+def nfc(path: str) -> str:
+    """macOS hands out umlauts in two spellings, depending on who wrote the file."""
+    return unicodedata.normalize("NFC", path)
+
+
+def crawled_files(corpus: Path) -> set[str]:
+    """Without the folders the crawler skips: a `node_modules` alone can outnumber the user's files."""
+    files = set()
+    for folder, subdirs, names in os.walk(corpus.resolve()):
+        subdirs[:] = [d for d in subdirs if d not in PRUNED_DIRS and not d.startswith(".")]
+        files.update(nfc(os.path.join(folder, n)) for n in names if not n.startswith("."))
+    return files
+
+
 def wait_for_spotlight(corpus: Path, share: float, timeout_s: int = 900) -> None:
     """B0/B1 ask the OS index. macOS fills it in the background and never for hidden folders."""
     if sys.platform != "darwin":
         return
-    files = sum(1 for p in corpus.rglob("*") if p.is_file() and not p.name.startswith("."))
+    files = crawled_files(corpus)
     deadline = time.monotonic() + timeout_s
     while True:
-        cmd = ["mdfind", "-onlyin", str(corpus.resolve()), "-count", 'kMDItemContentType == "*"']
-        known = int(subprocess.run(cmd, capture_output=True, text=True).stdout.strip() or 0)
-        if known >= share * files and known > 0:
+        cmd = ["mdfind", "-onlyin", str(corpus.resolve()), 'kMDItemContentType == "*"']
+        found = subprocess.run(cmd, capture_output=True, text=True).stdout.splitlines()
+        known = len(files & {nfc(p) for p in found})
+        if known >= share * len(files) and known > 0:
             return
         if time.monotonic() > deadline:
             raise SystemExit(
-                f"Spotlight knows only {known} of {files} files, so B0/B1 would be too low.\n"
+                f"Spotlight knows only {known} of {len(files)} files, so B0/B1 would be too low.\n"
                 "Is the repo in a hidden folder, in /tmp, or excluded from Spotlight?"
             )
-        print(f"    waiting for Spotlight: {known}/{files} files", flush=True)
+        print(f"    waiting for Spotlight: {known}/{len(files)} files", flush=True)
         time.sleep(15)
 
 

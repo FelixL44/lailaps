@@ -85,6 +85,14 @@ def test_missing_targets_stop_before_any_real_stage(tmp_path: Path, monkeypatch)
     assert not list(tmp_path.iterdir()), "nothing left that would block the real run"
 
 
+def test_spotlight_check_counts_only_crawled_files(tmp_path: Path):
+    for f in ("a.txt", ".hidden", "node_modules/x.js", ".git/y", "Müll/b.txt"):
+        (tmp_path / f).parent.mkdir(exist_ok=True)
+        (tmp_path / f).write_text("x")
+    found = {Path(f).relative_to(tmp_path.resolve()).as_posix() for f in run_ladder.crawled_files(tmp_path)}
+    assert found == {"a.txt", "Müll/b.txt"}
+
+
 def test_uncertainty_statistics():
     assert sign_test(np.array([1.0] * 5)) == pytest.approx(2 / 32)
     assert sign_test(np.array([1.0, -1.0, 0.0])) == 1.0
