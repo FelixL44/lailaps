@@ -165,7 +165,7 @@ Ein-Variablen-Leiter auf eingefrorenem `test`-Split + **Leave-One-Out (LOO)** au
 6. **`S2`** – Dense Text Only: `Qwen3-Embedding-0.6B` (Instruction-Prompt, 512d vs. 1024d Matryoshka)
 7. **`S3`** – Repräsentation: `1 Vektor/Dokument` vs. `Split-Context Identity Header + File-Aggregation`
 8. **`S4`** – Hybrid Text (`S3` + `B3` BM25F) + **Multimodal `SigLIP 2`** (unkalibrierte vs. kalibrierte Text/Foto-Fusion)
-9. **`S5`** – `+ Episodische Priors`: `event_date` & EXIF-Datum vs. `mtime`, Offline-EXIF-Geo, Download-Provenienz (`WhereFroms` / `Zone.Identifier`)
+9. **`S5`** – `+ Episodische Priors`: `event_date` & EXIF-Datum vs. `mtime`, Offline-EXIF-Geo, Download-Provenienz (`WhereFroms` / `Zone.Identifier`), neueste Version zuerst bei fast gleichem Text (FEL-256, im LOO als `S5-no-versions`)
 10. **`S6`** – `+ Cross-Encoder Reranker` (`Qwen3-Reranker-0.6B` auf Top-20 Text-/OCR-Kandidaten) + **Adaptive Compute Routing**
 11. **`S7`** – *Ceiling-/Kosten-Check:* `Qwen3-Embedding-4B` sowie `+ Lokale LLM-Query-Expansion` (lohnt sich der 3× RAM-/Latenzpreis?)
 

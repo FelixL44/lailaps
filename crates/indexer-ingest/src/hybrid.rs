@@ -10,7 +10,8 @@
 //! - `S4-calibrated`  per-channel Platt scaling fitted on the `dev` split + deterministic
 //!                    query-modality gate, combined as noisy-OR of calibrated probabilities
 //! - `S5-mtime`       `S4-calibrated` + time prior on file `mtime` (the naive baseline)
-//! - `S5-priors`      `S4-calibrated` + time prior on content/EXIF date + offline-geo prior
+//! - `S5-priors`      `S4-calibrated` + time prior on content/EXIF date + offline-geo prior +
+//!                    newest first among versions of one document (FEL-256)
 //! - `S6-rerank-kN`   `S5-priors` + `Qwen3-Reranker-0.6B` over the top-N fused candidates; its
 //!                    calibrated probability replaces the dense bi-encoder evidence of those
 //!                    candidates (BM25 lexical evidence, photo evidence and priors are kept)
@@ -19,6 +20,7 @@
 
 use std::cell::OnceCell;
 use std::collections::{hash_map, BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -54,6 +56,10 @@ const GEO_PRIOR_LOGIT: f32 = 1.0;
 const RERANK_TEXT_WORDS: usize = 300;
 /// Words in a hit's snippet (one UI line plus the preview column).
 const SNIPPET_WORDS: usize = 24;
+/// Two texts are versions of one document from this share of common 4-word sequences on (FEL-256) …
+const VERSION_SIMILARITY: f32 = 0.9;
+/// … if the shorter one has at least this many of them: short texts are alike by chance.
+const VERSION_MIN_SHINGLES: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HybridMode {
@@ -108,10 +114,12 @@ pub enum Component {
     TimePrior,
     /// Only the prior bonus. Place names stay in the BM25F `geo_provenance` field.
     GeoPrior,
+    /// Newest first among versions of one document (FEL-256).
+    Versions,
 }
 
 impl Component {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Bm25,
         Self::Dense,
         Self::Photo,
@@ -119,6 +127,7 @@ impl Component {
         Self::ModalityGate,
         Self::TimePrior,
         Self::GeoPrior,
+        Self::Versions,
     ];
 
     pub fn stage_id(self) -> &'static str {
@@ -130,6 +139,7 @@ impl Component {
             Self::ModalityGate => "S5-no-modality-gate",
             Self::TimePrior => "S5-no-time-prior",
             Self::GeoPrior => "S5-no-geo-prior",
+            Self::Versions => "S5-no-versions",
         }
     }
 }
@@ -795,6 +805,11 @@ impl HybridIndex {
                 tracing::info!("reranked top-{depth} in {} ms (top-1 margin was {margin:.2})", t.elapsed().as_millis());
             }
         }
+        let versions = matches!(self.mode, HybridMode::PriorsEvent | HybridMode::Rerank { .. } | HybridMode::Ceiling4b);
+        // A query that names a time wants the version from then, not the newest.
+        if versions && self.uses(Component::Versions) && self.query_priors(query).1.is_empty() {
+            newest_version_first(&mut ranked, &self.meta, query);
+        }
         let time = self.time_hint(query, opts);
         let places = query_place_candidates(query);
         // BM25 only returns docs with matching terms, so any BM25 hit counts. Dense and photo always
@@ -1233,6 +1248,61 @@ fn snippet(rerank_text: &str, query: &str) -> Option<String> {
     Some(out)
 }
 
+fn folded_words(s: &str) -> Vec<String> {
+    ascii_fold_lowercase(s).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect()
+}
+
+/// Among the top `CHANNEL_DEPTH` hits, versions of one document swap places so that the last saved
+/// one comes first. The places and scores they hold together stay the same, all other hits stay put.
+/// Files that differ in a query word (name, folder, header, text) are not swapped: the query tells
+/// them apart, e.g. invoices from one template with different numbers.
+/// shortcut: sees only the first `RERANK_TEXT_WORDS` words and the day of the mtime; versions saved
+/// on the same day keep their ranking. Store the full mtime with the next index format change.
+fn newest_version_first(ranked: &mut [(String, f32)], meta: &HashMap<String, DocMeta>, query: &str) {
+    let terms = folded_words(query);
+    let n = ranked.len().min(CHANNEL_DEPTH);
+    // Per hit: which query words it has, and its hashed 4-word sequences.
+    let docs: Vec<(Vec<bool>, HashSet<u64>)> = ranked[..n]
+        .iter()
+        .map(|(h, _)| {
+            let Some(m) = meta.get(h) else { return Default::default() };
+            let shingles = folded_words(body_of(&m.rerank_text))
+                .windows(4)
+                .map(|w| {
+                    let mut s = hash_map::DefaultHasher::new();
+                    w.hash(&mut s);
+                    s.finish()
+                })
+                .collect();
+            let words: HashSet<String> = folded_words(&m.rerank_text).into_iter().collect();
+            (terms.iter().map(|t| words.contains(t)).collect(), shingles)
+        })
+        .collect();
+    let same = |i: usize, j: usize| {
+        let ((ti, a), (tj, b)) = (&docs[i], &docs[j]);
+        let (small, large) = (a.len().min(b.len()), a.len().max(b.len()));
+        // The length check alone rules out most pairs before the sets are compared.
+        if ti != tj || small < VERSION_MIN_SHINGLES || (small as f32) < VERSION_SIMILARITY * large as f32 {
+            return false;
+        }
+        let common = a.intersection(b).count();
+        common as f32 >= VERSION_SIMILARITY * (a.len() + b.len() - common) as f32
+    };
+    let mut done = vec![false; n];
+    for i in 0..n {
+        if done[i] {
+            continue;
+        }
+        let places: Vec<usize> = (i..n).filter(|&j| j == i || (!done[j] && same(i, j))).collect();
+        let mut hashes: Vec<String> = places.iter().map(|&j| ranked[j].0.clone()).collect();
+        hashes.sort_by_key(|h| std::cmp::Reverse(meta.get(h).and_then(|m| m.mtime_date.as_deref())));
+        for (&j, h) in places.iter().zip(hashes) {
+            ranked[j].0 = h;
+            done[j] = true;
+        }
+    }
+}
+
 fn logit(p: f32) -> f32 {
     let p = p.clamp(1e-6, 1.0 - 1e-6);
     (p / (1.0 - p)).ln()
@@ -1492,6 +1562,35 @@ mod tests {
         assert!(snippet(&text, "Zebra").unwrap().starts_with("w0 "));
         assert_eq!(snippet("File: a.jpg\nFolder: F\n[und | undated | ]\n", "Hund"), None);
         assert_eq!(snippet("", "Hund"), None);
+    }
+
+    #[test]
+    fn versions_of_one_document_are_ordered_newest_first() {
+        let text = |start: usize| (start..start + 100).map(|i| format!("wort{i}")).collect::<Vec<_>>().join(" ");
+        let doc = |name: &str, day: &str, body: String| {
+            let mut m = meta_at(&format!("/r/{name}"), &[]);
+            m.mtime_date = Some(day.into());
+            m.rerank_text = format!("File: {name}\nFolder: r\n[de | undated | ]\n{body}");
+            (name.to_string(), m)
+        };
+        let meta = HashMap::from([
+            doc("lebenslauf_alt", "2024-01-01", text(0)),
+            doc("anderes", "2026-12-01", text(500)),
+            doc("lebenslauf_neu", "2026-05-01", text(2)),
+            doc("kurz1", "2020-01-01", "Danke".into()),
+            doc("kurz2", "2026-01-01", "Danke".into()),
+            doc("lebenslauf_mittel", "2025-01-01", text(1)),
+        ]);
+        let order = |query: &str| {
+            let names = ["lebenslauf_alt", "anderes", "lebenslauf_neu", "kurz1", "kurz2", "lebenslauf_mittel"];
+            let mut ranked: Vec<(String, f32)> = names.iter().zip([6., 5., 4., 3., 2., 1.]).map(|(n, s)| (n.to_string(), s)).collect();
+            newest_version_first(&mut ranked, &meta, query);
+            assert_eq!(ranked.iter().map(|r| r.1).collect::<Vec<_>>(), [6., 5., 4., 3., 2., 1.], "scores stay in place");
+            ranked.into_iter().map(|r| r.0).collect::<Vec<_>>()
+        };
+        assert_eq!(order("Lebenslauf"), ["lebenslauf_neu", "anderes", "lebenslauf_mittel", "kurz1", "kurz2", "lebenslauf_alt"]);
+        // The query names one version: it stays on top, only the other two are ordered.
+        assert_eq!(order("Lebenslauf alt"), ["lebenslauf_alt", "anderes", "lebenslauf_neu", "kurz1", "kurz2", "lebenslauf_mittel"]);
     }
 
     #[test]
