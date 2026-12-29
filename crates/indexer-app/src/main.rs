@@ -800,8 +800,14 @@ fn main() {
                     &item("quit", "Beenden")?,
                 ],
             )?;
+            // macOS colours a template image to fit the menu bar. Windows does not, so there the blue
+            // tile keeps the icon visible on light and dark taskbars.
+            #[cfg(target_os = "macos")]
+            let icon = tauri::include_image!("icons/tray.png");
+            #[cfg(not(target_os = "macos"))]
+            let icon = tauri::include_image!("icons/icon.png");
             TrayIconBuilder::new()
-                .icon(tauri::include_image!("icons/icon.png"))
+                .icon_templated(icon)
                 .tooltip(TITLE)
                 .menu(&menu)
                 // The pointer reaches the icon before the menu opens: show what the system says now.
