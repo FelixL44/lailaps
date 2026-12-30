@@ -2,7 +2,7 @@
 
 ## Projektziel & Kernregeln
 
-`lailaps` ist ein **100 % lokaler, plattformübergreifender (macOS + Windows) Known-Item Datei- und Foto-Indexer** mit minimalistischem Spotlight-Suchfeld. Es ist ein fokussiertes Search/Retrieval-Engineering-Projekt (**Ziel: Ende Januar 2027**, Bewerbungs-Showcase: Juni 2027; Ergebnis: tiefes technisches Retrieval-Writeup auf Exa-Niveau + echter Alltagseinsatz auf MacBook Pro M5 16 GB sowie Windows-PC mit großen unsortierten Fotosammlungen).
+`lailaps` ist ein **100 % lokaler, plattformübergreifender (macOS + Windows) Known-Item Datei- und Foto-Indexer** mit minimalistischem Spotlight-Suchfeld. Es ist ein fokussiertes Search/Retrieval-Engineering-Projekt (**Ziel: Ende Januar 2027**; Ergebnis: tiefes technisches Retrieval-Writeup + echter Alltagseinsatz auf macOS und Windows, auch mit großen unsortierten Fotosammlungen).
 
 ### Nicht verhandelbare Leitplanken
 1. **Kein Chat / kein RAG-Assistent:** Die Ausgabe ist eine blitzschnell gerankte Ergebnisliste von Dateien/Fotos mit Vorschau (QuickLook/Thumbnail) und Begründungs-Snippet – kein generativer Chat.

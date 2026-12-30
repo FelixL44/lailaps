@@ -1,8 +1,8 @@
-# Masterplan: `lailaps` (Sprint: Ende Dez 2026 – Januar 2027 · Bewerbungen: Juni 2027)
+# Masterplan: `lailaps` (Ende Dez 2026 – Januar 2027)
 
 ## 0. Kontext, Ziel & geschärfte Leitfrage
 
-- **Ziel:** Ein blitzschneller, 100 % lokaler Datei- und Foto-Indexer mit minimalistischer Spotlight-Oberfläche für **macOS (MacBook Pro M5, 16 GB)** und **Windows (inkl. großer, unsortierter Familien-Fotosammlungen)** – gebaut als tiefes Search-/Retrieval-Engineering-Projekt mit rigoroser Evaluation, Ablationsstudie und technischem Writeup (Zielrichtung: Retrieval-Teams wie Exa).
+- **Ziel:** Ein blitzschneller, 100 % lokaler Datei- und Foto-Indexer mit minimalistischer Spotlight-Oberfläche für **macOS (MacBook Pro M5, 16 GB)** und **Windows (inkl. großer, unsortierter Fotosammlungen)** – gebaut als tiefes Search-/Retrieval-Engineering-Projekt mit rigoroser Evaluation, Ablationsstudie und technischem Writeup.
 - **Bewusster Nicht-Scope:** Kein Chat, keine LLM-Textzusammenfassung im Suchpfad, kein Dokumenten-Verwaltungs-UI, keine Cloud-Sync-Features.
 
 ### Leitfrage (Pareto-Formulierung)
@@ -16,11 +16,11 @@
 Referenzierung über `content_blake3` (damit Verschieben/Umbenennen die Ground Truth nicht bricht) und **Graded Relevance** (`2` = exakt gesuchte Datei/Version/Foto, `1` = ältere Version oder anderes Foto derselben Szene/Serie, `0` = falsch).
 
 **Drei Erhebungsquellen gegen Lexical-Leakage-Bias:**
-1. **Memory-First & Search-Diary (~80 Queries):** Reale Suchbedürfnisse aus dem Gedächtnis notieren, *bevor* im Dateisystem nachgesehen wird (*„Studienbescheinigung Uni Mexiko“*, *„Mietvertrag Guadalajara“*, *„Impfpass Scan“*) + laufendes Such-Tagebuch im Januar.
+1. **Memory-First & Search-Diary (~80 Queries):** Reale Suchbedürfnisse aus dem Gedächtnis notieren, *bevor* im Dateisystem nachgesehen wird (erfundene Beispiele: *„Studienbescheinigung Auslandssemester“*, *„Mietvertrag Kaution“*, *„Garantie Waschmaschine“*) + laufendes Such-Tagebuch im Januar.
 2. **Stratifiziertes 5-Sekunden-Flashcard-Sampling (~80 Queries):** Zufällige Stichprobe aus schweren Dateien/Fotos; Dokument/Foto wird maximal 5 Sekunden angezeigt, ausgeblendet, dann freie Suchformulierung aus der Erinnerungsperspektive.
 3. **Foto- & Navigational-Slices (~60–80 Queries):**
-   - Unsortierte Fotos (*„Hund im Schnee“*, *„Strand Sonnenuntergang Mexiko“*, *„Reisepass abfotografiert auf Holztisch“*, *„Geburtstagskuchen im Garten 2019“*).
-   - Kurze exakte Alltags-Queries (*„Steuer 2024“*, *„package.json“*, *„Lebenslauf pdf“*) als Anti-Regressions-Test.
+   - Unsortierte Fotos (*„Hund im Schnee“*, *„Strand Sonnenuntergang“*, *„Kassenzettel abfotografiert auf Holztisch“*, *„Geburtstagskuchen im Garten 2019“*).
+   - Kurze exakte Alltags-Queries (*„Rechnung 2024“*, *„package.json“*, *„Handbuch pdf“*) als Anti-Regressions-Test.
 
 **Pflicht-Slices für die Auswertung:**
 - `cross_lingual` (z. B. DE-Anfrage → ES/PT/EN-Dokument)
@@ -146,9 +146,9 @@ Ein schwebendes Suchfeld, das auch Laien am Familien-PC ohne Erklärung bedienen
 
 **Barrierefreiheit.** ✅ `role="dialog"`, beschriftetes Eingabefeld, Chip-Knöpfe mit `aria-label`, sichtbarer Fokus an Chips, `prefers-reduced-motion`. ✅ Listen und Streifen haben `listbox`/`option`-Rollen, das Suchfeld nennt die Auswahl über `aria-activedescendant` (mit einem echten Screenreader noch nicht geprüft).
 
-**Entschiedene Fragen (Felix, 22.12.2026).**
+**Entschiedene Fragen (22.12.2026).**
 1. *Mehrere Ordner-Chips gleichzeitig?* **nein, ein Chip.** Den häufigsten Fall (mehrere Ordner gleichen Namens) deckt schon „Alle „Fotos““ ab. Ein Chip hält das Bild „ich suche nur hier“ für Laien eindeutig; mehrere Chips würfen die Frage UND oder ODER auf. Der Vertrag (`scope: Vec<String>`) erlaubt mehrere Ordner später ohne IPC-Änderung, wenn FEL-232 (Anteil Scope-Suchen) Bedarf zeigt. Ein neues `/` ersetzt den bestehenden Chip (heutiges Verhalten).
-2. *Ordner-Vorschläge auch mitten in der Anfrage?* **nur am Feldanfang** (heutiges Verhalten). Mitten im Text ist `/` mehrdeutig (`1/2019`, `und/oder`, eingefügte Pfade), und ein unerwartet aufklappendes Menü stört beim Tippen. Wer nachträglich einschränken will, setzt den Cursor an den Anfang und tippt `/`. Im Familien-Test beobachten, ob jemand `/` hinten versucht.
+2. *Ordner-Vorschläge auch mitten in der Anfrage?* **nur am Feldanfang** (heutiges Verhalten). Mitten im Text ist `/` mehrdeutig (`1/2019`, `und/oder`, eingefügte Pfade), und ein unerwartet aufklappendes Menü stört beim Tippen. Wer nachträglich einschränken will, setzt den Cursor an den Anfang und tippt `/`. Im Praxistest beobachten, ob jemand `/` hinten versucht.
 3. *Leeres Feld mit Scope = „neueste Dateien im Ordner“?* **ja**, als klar beschriftete Liste „Neueste in „Fotos““, sortiert nach Inhaltsdatum (EXIF-Aufnahmedatum für Fotos, sonst `date` wie im Vertrag), kein Relevanz-Ranking. Damit ist ein gewählter Ordner sofort nützlich („die Fotos von letzter Woche“). ✅ Leere `query` plus Scope: Der Daemon antwortet mit den neuesten Dateien, nach Datum absteigend (FEL-240). In FEL-232 diese Öffnungen nicht als Antwort auf eine Anfrage werten. Ohne Scope bleibt das leere Feld bei Pins/Verlauf.
 
 ---
@@ -201,11 +201,11 @@ Ein-Variablen-Leiter auf eingefrorenem `test`-Split + **Leave-One-Out (LOO)** au
 
 ---
 
-## 8. Meilensteine: Ziel Ende Januar 2027 (Bewerbungen Juni 2027)
+## 8. Meilensteine: Ziel Ende Januar 2027
 
 - **Phase 0 – Ende Dez 2026 (Setup & Eval-Fundament):** Repo-Struktur, Search-Diary starten, Modell-Auswahl & ONNX/GGUF-Artefakte (`SigLIP 2`, `Qwen3-Embedding-0.6B`, `Qwen3-Reranker-0.6B`) + Offline-Geodaten verifizieren, `make_messy_corpus.py` (`eval/public`), `eval/personal` v1 (Dokumente + Fotos) sowie Eval-Harness + Baselines `B0`–`B2`.
 - **Phase 1 – Januar 2027, Woche 1 (Ingestion, OS-Adapter, OCR, EXIF-Geo & `B3`):** Crawler mit Secret-Guard + Cloud-Stub-Schutz, Fast-Path-Parser, die 4 OS-Adapter für macOS & Windows (FS-Events, `Apple Vision` / `Windows.Media.Ocr` + `RapidOCR-ONNX`, Provenienz, Keychain/DPAPI + `SQLCipher`), EXIF + Offline-GeoNames-Resolver und Volltext-Baseline `B3`.
 - **Phase 2 – Januar 2027, Woche 2 (Multimodale Embeddings, Hybrid & Priors `S1`–`S5`):** `Qwen3-Embedding-0.6B` (GGUF) vs. `bge-m3`, `SigLIP 2` (ONNX) für Fotos, Split-Context Identity Header, `Tantivy` + `USearch` Hybrid-Suche, episodische Zeit-/Geo-/Provenienz-Priors und kalibrierte Text/Foto-Fusion (`S1`–`S5`).
 - **Phase 3 – Januar 2027, Woche 3 (Reranker, Adaptive Routing & Tauri v2 Spotlight-UI):** `Qwen3-Reranker-0.6B` + Adaptive Compute Routing (`S6`), Ceiling-Ablationen (`S7`: `Qwen3-4B`, LLM-Query-Rewrite), Live-Watcher-Daemon, minimalistisches Tauri-v2-Overlay (Mac + Windows) & Praxistest inkl. großer Windows-Fotosammlung.
-- **Phase 4 – Januar 2027, Woche 4 (Finale Ablationsläufe, Packaging & Exa-Level Writeup):** Eingefrorener Komplettlauf `B0`–`S7` + Leave-One-Out auf `eval/personal` & `eval/public`, Pareto-Plots, Fehler-Taxonomie, Ein-Klick-Installer (Mac & Windows) und Veröffentlichung des technischen Retrieval-Writeups + öffentlichen Repos/Benchmarks.
-- **Ab Februar 2027 (Alltagseinsatz) → Juni 2027 (Bewerbungen):** Laufendes Dogfooding im Alltag; im Juni 2027 gezielte Bewerbungen bei Search-/Retrieval-Teams mit fertigem System, reproduzierbarem Benchmark und Writeup.
+- **Phase 4 – Januar 2027, Woche 4 (Finale Ablationsläufe, Packaging & Writeup):** Eingefrorener Komplettlauf `B0`–`S7` + Leave-One-Out auf `eval/personal` & `eval/public`, Pareto-Plots, Fehler-Taxonomie, Ein-Klick-Installer (Mac & Windows) und Veröffentlichung des technischen Retrieval-Writeups + öffentlichen Repos/Benchmarks.
+- **Ab Februar 2027:** Laufender Alltagseinsatz.
