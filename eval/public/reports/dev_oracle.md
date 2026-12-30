@@ -11,6 +11,7 @@
 | **photos_visual** | 8 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
 | **temporal_and_geo** | 5 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
 | **exact_nav** | 5 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+| **scoped** | 0 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 |
 
 ## 2. Query Latency & System Cost
 
@@ -20,5 +21,6 @@
 | Warm `p95` latency | 0.00 ms | `< 120.00 ms` |
 | Warm `p99` latency | 0.00 ms | — |
 | Cold-Wake latency (1st query) | 0.00 ms | — |
-| `phys_footprint` / Working Set RAM | 6.81 MiB | `<= 1331.20 MiB` (1.3 GB) |
+| `phys_footprint` / Working Set RAM | 8.20 MiB | `<= 1331.20 MiB` (1.3 GB) |
+| Resident incl. mmap'd model weights | 17.34 MiB | — |
 | Corpus files | 3000 | — |

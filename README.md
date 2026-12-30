@@ -60,12 +60,12 @@ How often the right file comes first, in 30 searches over 3,000 synthetic files:
 | :--- | ---: | ---: |
 | Spotlight, with filler words removed | 6 of 30 | 6 of 30 |
 | Full-text search with OCR | 11 of 30 | 12 of 30 |
-| Text, meaning and photos, simply merged by rank | 14 of 30 | 25 of 30 |
-| **Lailaps** | **22 of 30** | **29 of 30** |
+| Text, meaning and photos, simply merged by rank | 13 of 30 | 26 of 30 |
+| **Lailaps** | **22 of 30** | **30 of 30** |
 
-Real files are harder: in my own documents and photos, the right file was first for 16 of 37 searches and in the top five for 26.
+Real files are harder: in my own documents and photos, the right file was first for 42 of 100 searches and in the top five for 71 (Spotlight: 21 and 30).
 
-95 % of searches take less than 70 ms, with a memory footprint of about 1.1 GB (MacBook Pro M5, 16 GB, 1,800 real files).
+95 % of searches took less than 40 ms (on battery up to 92 ms), with a memory footprint of about 1.2 GB (MacBook Pro M5, 16 GB, 7,885 real files).
 
 > [!NOTE]
 > These are development numbers: the same searches were used to tune the system. The final numbers will come from a

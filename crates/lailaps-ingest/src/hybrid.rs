@@ -210,10 +210,10 @@ pub struct Calibration {
 }
 
 impl Calibration {
-    /// Platt parameters fitted on the public `dev` split (`dev_s6-routed-k5.calibration.json`).
+    /// Platt parameters fitted on the public `dev` split (`rehearsal-dev/dev_s6-routed-k5.calibration.json`).
     /// Refitting them on the 37 personal `dev` queries ranked no better there (FEL-257), so one set
     /// serves every corpus. shortcut: BM25 scores scale with corpus size; check again on a library
-    /// far beyond the measured 1,800 files.
+    /// far beyond the measured 7,885 files.
     pub fn public_default() -> Self {
         Self {
             params: HashMap::from([
