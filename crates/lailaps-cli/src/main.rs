@@ -746,13 +746,13 @@ fn selftest_search(paths: &RuntimePaths, tmp: &std::path::Path) -> Result<()> {
     std::fs::create_dir(&index)?;
     std::fs::write(corpus.join("notiz_1.txt"), "Mietvertrag Wohnung Lissabon, Kaution 1200 Euro")?;
     std::fs::write(corpus.join("notiz_2.txt"), "Apfelkuchen mit Zimt und Streuseln backen")?;
-    // The app icon stands in for a photo: a white magnifying glass on blue, without text.
+    // The app icon stands in for a photo: a pixel-art puppy on blue, without text.
     std::fs::write(corpus.join("bild_1.png"), include_bytes!("../../lailaps-app/icons/icon.png"))?;
 
     let key = IndexKey::ephemeral()?;
     HybridIndex::build_for_roots(&[corpus], &paths.root_dir, HybridMode::PriorsEvent, Some((&index, &key)))?;
     let idx = HybridIndex::open(&index, &paths.root_dir, &key)?;
-    for (query, expected) in [("lease contract Lisbon flat", "notiz_1.txt"), ("a magnifying glass", "bild_1.png")] {
+    for (query, expected) in [("lease contract Lisbon flat", "notiz_1.txt"), ("a puppy", "bild_1.png")] {
         let hits = idx.search(query, 3)?;
         let found = hits.first().map(|h| h.filename.as_str());
         anyhow::ensure!(found == Some(expected), "Search for '{query}' returned {found:?} first instead of {expected}");

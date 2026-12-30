@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2F6FD6" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/100%20%25-local-2F6FD6" alt="100 % local">
   <img src="https://img.shields.io/badge/built%20with-Rust-2F6FD6" alt="Built with Rust">
   <img src="https://img.shields.io/badge/macOS%2013%2B%20%C2%B7%20Windows%20in%20testing-1e1e1e" alt="macOS 13 or later, Windows in testing">
@@ -84,7 +85,7 @@ make setup   # builds the program and downloads the models, once
 make app     # installs "Lailaps.app" into /Applications
 ```
 
-Then press <kbd>⌥</kbd> <kbd>Space</kbd>. Everything else is in the menu bar, under the magnifier.
+Then press <kbd>⌥</kbd> <kbd>Space</kbd>. Everything else is in the menu bar, under the dog.
 
 A Windows version exists and is being tested.
 
@@ -139,4 +140,7 @@ cargo test -p lailaps-ipc fixture_matches_contract && node ui/contract.test.mjs
 The most useful report is a search that did **not** find your file. Please open an
 [issue](https://github.com/FelixL44/lailaps/issues) and describe the search, without private file names.
 
-<!-- LAUNCH: add a LICENSE file and name it here. -->
+## License
+
+[MIT](LICENSE). The place names come from [GeoNames](https://www.geonames.org) under
+[CC BY 4.0](assets/geonames/ATTRIBUTION.md). The models are downloaded separately and keep their own licenses.
