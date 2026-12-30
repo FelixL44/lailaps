@@ -1,6 +1,7 @@
 //! Deterministic (< 1 ms, no LLM) query parsing for the `S4` modality gate and `S5` episodic priors.
 //!
 //! - Modality: photo cue (`Foto`, `photo`, `imagen` …) vs. document cue (`PDF`, `Scan`, `Rechnung` …).
+//! - File type: `Excel`, `Word`, `slides`, `PDF` … (FEL-257).
 //! - Time: explicit year (`2019`), season (`Sommer`, `winter`, `verano` …), relative (`letzten Sommer`).
 //! - Dates are compared against the *content* date (page-1 / EXIF) or, for the ablation, `mtime`.
 
@@ -35,7 +36,7 @@ impl TimeHint {
 
 const PHOTO_CUES: &[&str] = &[
     "foto", "fotos", "photo", "photos", "bild", "bilder", "picture", "pic", "imagen", "imagenes",
-    "selfie", "strandfoto", "urlaubsfoto",
+    "selfie", "strandfoto", "urlaubsfoto", "screenshot", "screenshots",
 ];
 const DOC_CUES: &[&str] = &[
     "pdf", "scan", "gescannt", "gescannte", "gescannter", "eingescannt", "eingescannter", "dokument",
@@ -45,6 +46,47 @@ const DOC_CUES: &[&str] = &[
 
 const DOC_SUFFIXES: &[&str] = &["vertrag", "rechnung", "bescheid", "bescheinigung", "dokument"];
 
+/// A file type the query names. Weak evidence: "Word" and "slides" also occur as plain words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileType {
+    Spreadsheet,
+    TextDocument,
+    Slides,
+    Pdf,
+}
+
+impl FileType {
+    pub fn matches(self, filename: &str) -> bool {
+        let ext = filename.rsplit_once('.').map(|(_, e)| e.trim().to_ascii_lowercase()).unwrap_or_default();
+        let known: &[&str] = match self {
+            Self::Spreadsheet => &["xlsx", "xls", "xlsm", "csv", "numbers", "ods"],
+            Self::TextDocument => &["docx", "doc", "odt", "pages", "rtf"],
+            // Slides are often passed on as a PDF.
+            Self::Slides => &["pptx", "ppt", "key", "odp", "pdf"],
+            Self::Pdf => &["pdf"],
+        };
+        known.contains(&ext.as_str())
+    }
+}
+
+/// The first file type named in the query. A "Screenshot einer Excel-Tabelle" is a picture, not a table.
+pub fn parse_file_type(query: &str) -> Option<FileType> {
+    let toks = tokens(query);
+    if toks.iter().any(|t| is_photo_cue(t)) {
+        return None;
+    }
+    toks.iter().find_map(|t| {
+        Some(match t.as_str() {
+            "excel" | "xls" | "xlsx" | "csv" | "spreadsheet" | "tabelle" | "exceltabelle" => FileType::Spreadsheet,
+            "word" | "doc" | "docx" | "worddokument" => FileType::TextDocument,
+            "powerpoint" | "ppt" | "pptx" | "keynote" | "slides" | "folie" | "folien" | "prasentation"
+            | "praesentation" | "presentation" | "presentacion" | "diapositivas" => FileType::Slides,
+            "pdf" => FileType::Pdf,
+            _ => return None,
+        })
+    })
+}
+
 fn tokens(query: &str) -> Vec<String> {
     ascii_fold_lowercase(query)
         .split(|c: char| !c.is_alphanumeric())
@@ -53,12 +95,14 @@ fn tokens(query: &str) -> Vec<String> {
         .collect()
 }
 
+/// Compound words like "Strandfoto" / "Bergwanderung Foto" still count as photo cues.
+fn is_photo_cue(t: &str) -> bool {
+    PHOTO_CUES.contains(&t) || t.ends_with("foto") || t.ends_with("fotos")
+}
+
 pub fn parse_modality(query: &str) -> QueryModality {
     let toks = tokens(query);
-    // Compound words like "Strandfoto" / "Bergwanderung Foto" still count as photo cues.
-    let photo = toks
-        .iter()
-        .any(|t| PHOTO_CUES.contains(&t.as_str()) || t.ends_with("foto") || t.ends_with("fotos"));
+    let photo = toks.iter().any(|t| is_photo_cue(t));
     // German compounds: "Mietvertrag", "Steuerbescheid", "Studienbescheinigung".
     let doc = toks
         .iter()
@@ -124,6 +168,17 @@ pub fn parse_time(query: &str, today: (i32, u32)) -> TimeHint {
         }
     }
     hint
+}
+
+/// The query without the year that `hint` stands for: once understood as a time it must not also
+/// match as a word ("2024" in a file name) or colour the image search (FEL-257).
+pub fn without_year(query: &str, hint: &TimeHint) -> String {
+    let Some(year) = hint.year.map(|y| y.to_string()) else { return query.to_string() };
+    let rest: String = query
+        .split_inclusive(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.trim_end_matches(|c: char| !c.is_alphanumeric()) != year)
+        .collect();
+    if rest.chars().any(char::is_alphanumeric) { rest } else { query.to_string() }
 }
 
 /// `+1` full match, `0` unknown/partial, `-1` contradicts. `date` is `YYYY-MM-DD`.
@@ -193,6 +248,20 @@ mod tests {
         // December 2026: "letzten Sommer" = summer 2026, "letzten Winter" = winter 2025/26.
         assert_eq!(parse_time("Fotos vom letzten Sommer", (2026, 12)).year, Some(2026));
         assert_eq!(parse_time("last winter photos", (2026, 12)).year, Some(2025));
+
+        assert_eq!(parse_modality("Screenshot vom Fahrplan"), QueryModality::Photo);
+        assert_eq!(parse_file_type("Excel zur Steuer"), Some(FileType::Spreadsheet));
+        assert_eq!(parse_file_type("Präsentation Statistik"), Some(FileType::Slides));
+        assert_eq!(parse_file_type("Mietvertrag Lissabon"), None);
+        assert_eq!(parse_file_type("Screenshot einer Excel Tabelle"), None);
+        assert!(FileType::TextDocument.matches("Lebenslauf .DOCX") && !FileType::TextDocument.matches("Word.pdf"));
+
+        let year = |q: &str| without_year(q, &parse_time(q, (2026, 12)));
+        assert_eq!(year("Frau in Rom 2024"), "Frau in Rom ");
+        assert_eq!(year("Steuer_2024.pdf"), "Steuer_pdf");
+        assert_eq!(year("Rechnung 20245"), "Rechnung 20245");
+        assert_eq!(year("Fotos vom letzten Sommer"), "Fotos vom letzten Sommer");
+        assert_eq!(year("2024"), "2024");
 
         assert_eq!(unix_secs_to_ymd(0), "1970-01-01");
         assert_eq!(unix_secs_to_ymd(1_795_824_000), "2026-11-28");

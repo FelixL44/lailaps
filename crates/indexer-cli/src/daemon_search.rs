@@ -11,7 +11,7 @@ use base64::Engine as _;
 use indexer_core::IndexKey;
 use indexer_ingest::{DetailedHit, HybridIndex, SearchOpts};
 use indexer_ipc::{FolderDto, HitModality, HitReasonDto, IpcResponse, QueryPriorDto, ReasonKind, SearchHitDto};
-use indexer_search::priors::{QueryModality, Season, TimeHint};
+use indexer_search::priors::{FileType, QueryModality, Season, TimeHint};
 use indexer_search::SearchResultHit;
 use tokio::sync::oneshot;
 
@@ -223,12 +223,12 @@ fn answer(
         Ok(h) => h.into_iter().enumerate().map(to_dto).collect(),
         Err(e) => return error(&format!("Suche fehlgeschlagen: {e:#}")),
     };
-    let (modality, time) = idx.query_priors(&job.query);
+    let (modality, file_type, time) = idx.query_priors(&job.query);
     IpcResponse::SearchResults {
         request_id: job.request_id,
         hits,
         latency_ms: (t.elapsed().as_secs_f64() * 10_000.0).round() / 10.0,
-        priors: prior_chips(modality, time),
+        priors: prior_chips(modality, file_type, time),
     }
 }
 
@@ -273,12 +273,17 @@ fn hit_dto(d: DetailedHit, thumbs: Option<&Thumbs>, offline: &[PathBuf]) -> Sear
 }
 
 /// Chips for what the parser understood; keys are what the UI sends back in `disabled_priors`.
-fn prior_chips(modality: QueryModality, time: TimeHint) -> Vec<QueryPriorDto> {
+fn prior_chips(modality: QueryModality, file_type: Option<FileType>, time: TimeHint) -> Vec<QueryPriorDto> {
     let mut out = Vec::new();
-    match modality {
-        QueryModality::Photo => out.push(QueryPriorDto { key: "kind:photo".into(), label: "Typ: Foto".into() }),
-        QueryModality::Document => out.push(QueryPriorDto { key: "kind:document".into(), label: "Typ: Dokument".into() }),
-        QueryModality::Unknown => {}
+    let mut kind = |key: &str, label: &str| out.push(QueryPriorDto { key: format!("kind:{key}"), label: format!("Typ: {label}") });
+    match (modality, file_type) {
+        (_, Some(FileType::Spreadsheet)) => kind("spreadsheet", "Tabelle"),
+        (_, Some(FileType::TextDocument)) => kind("word", "Word-Dokument"),
+        (_, Some(FileType::Slides)) => kind("slides", "Präsentation"),
+        (_, Some(FileType::Pdf)) => kind("pdf", "PDF"),
+        (QueryModality::Photo, None) => kind("photo", "Foto"),
+        (QueryModality::Document, None) => kind("document", "Dokument"),
+        (QueryModality::Unknown, None) => {}
     }
     if !time.is_empty() {
         let season = time.season.map(|s| match s {
@@ -377,10 +382,12 @@ mod tests {
         let labels: Vec<_> = dto.reasons.iter().map(|r| r.label.as_str()).collect();
         assert_eq!(labels, ["Bildinhalt", "Ort Bariloche", "Datum Jan 2019"]);
 
-        let chips = prior_chips(QueryModality::Photo, TimeHint { year: Some(2026), season: Some(Season::Summer) });
+        let chips = prior_chips(QueryModality::Photo, None, TimeHint { year: Some(2026), season: Some(Season::Summer) });
         let chips: Vec<_> = chips.iter().map(|c| (c.key.as_str(), c.label.as_str())).collect();
         assert_eq!(chips, [("kind:photo", "Typ: Foto"), ("time", "Zeit: Sommer 2026")]);
-        assert!(prior_chips(QueryModality::Unknown, TimeHint::default()).is_empty());
+        assert!(prior_chips(QueryModality::Unknown, None, TimeHint::default()).is_empty());
+        let excel = prior_chips(QueryModality::Document, Some(FileType::Spreadsheet), TimeHint::default());
+        assert_eq!(excel.len(), 1, "one type chip switches both type hints off");
     }
 
     #[test]

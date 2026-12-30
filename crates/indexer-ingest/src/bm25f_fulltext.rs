@@ -28,7 +28,7 @@ use indexer_search::{
 use indexer_search::priors::unix_secs_to_ymd;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use tantivy::collector::TopDocs;
+use tantivy::collector::{DocSetCollector, TopDocs};
 use tantivy::query::{BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, Occur, Query, QueryParser, RangeQuery, RegexQuery};
 use tantivy::schema::{
     Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, STORED, STRING,
@@ -561,39 +561,23 @@ impl B3FulltextIndex {
     /// `folders`: absolute folder paths (subfolders included) as a hard filter; empty = everywhere.
     /// The filter scores 0, so BM25 scores (and with them the fusion calibration) stay unchanged.
     pub fn search_in(&self, raw_query: &str, top_k: usize, folders: &[String]) -> Result<Vec<SearchResultHit>> {
+        Ok(self.search_covering(raw_query, "", top_k, folders)?.into_iter().map(|(h, _)| h).collect())
+    }
+
+    /// Like [`Self::search_in`], plus how much of `words` each hit contains: 0 … 1, rare words
+    /// count more (IDF). Without a word to look for it is 1.
+    pub(crate) fn search_covering(
+        &self,
+        raw_query: &str,
+        words: &str,
+        top_k: usize,
+        folders: &[String],
+    ) -> Result<Vec<(SearchResultHit, f32)>> {
         let sanitized = sanitize_query_for_bm25f(raw_query);
         if sanitized.is_empty() {
             return Ok(Vec::new());
         }
-
-        let mut parser = QueryParser::for_index(
-            &self.index,
-            vec![
-                self.f_filename_exact,
-                self.f_filename,
-                self.f_folder_path,
-                self.f_geo_provenance,
-                self.f_header,
-                self.f_body,
-            ],
-        );
-        // Exact PLAN.md §3.3 Multi-Field BM25F boosts:
-        parser.set_field_boost(self.f_filename_exact, 5.0);
-        parser.set_field_boost(self.f_filename, 3.0);
-        parser.set_field_boost(self.f_folder_path, 1.5);
-        parser.set_field_boost(self.f_geo_provenance, 2.0);
-        parser.set_field_boost(self.f_header, 2.0);
-        parser.set_field_boost(self.f_body, 1.0);
-
-        let (query, _errs) = parser.parse_query_lenient(&sanitized);
-        let mut any_of = vec![query];
-        for word in compound_parts(&sanitized) {
-            let inside = RegexQuery::from_pattern(&format!(".*{word}.*"), self.f_filename)?;
-            any_of.push(Box::new(BoostQuery::new(Box::new(inside), COMPOUND_SCORE)));
-        }
-        // The best of them plus a tenth of the rest: BM25 scores above COMPOUND_SCORE hardly move
-        // (the fusion is calibrated on them), and the whole word stays ahead of a part.
-        let mut query: Box<dyn Query> = Box::new(DisjunctionMaxQuery::with_tie_breaker(any_of, 0.1));
+        let mut query = self.any_word_query(&sanitized)?;
         if !folders.is_empty() {
             let in_scope: Vec<(Occur, Box<dyn Query>)> =
                 folders.iter().map(|f| (Occur::Should, folder_range(f))).collect();
@@ -605,8 +589,22 @@ impl B3FulltextIndex {
         let searcher = self.reader.searcher();
         let top_docs = searcher.search(&query, &TopDocs::with_limit(top_k))?;
 
+        let n = searcher.num_docs() as f32;
+        let mut found = Vec::new();
+        for word in split_raw_identifier_parts(&sanitize_query_for_bm25f(words)) {
+            if is_stopword(&ascii_fold_lowercase(&word)) {
+                continue;
+            }
+            let docs = searcher.search(&self.any_word_query(&word)?, &DocSetCollector)?;
+            let df = docs.len() as f32;
+            found.push((((n - df + 0.5) / (df + 0.5)).ln_1p(), docs));
+        }
+        let all: f32 = found.iter().map(|(idf, _)| idf).sum();
+
         let mut hits = Vec::with_capacity(top_docs.len());
         for (score, addr) in top_docs {
+            let covered: f32 = found.iter().filter(|(_, docs)| docs.contains(&addr)).map(|(idf, _)| idf).sum();
+            let share = if all > 0.0 { covered / all } else { 1.0 };
             let doc: TantivyDocument = searcher.doc(addr)?;
             let abs_path = doc
                 .get_first(self.f_abs_path)
@@ -628,15 +626,48 @@ impl B3FulltextIndex {
                 .unwrap_or("B3 BM25F")
                 .to_string();
 
-            hits.push(SearchResultHit {
+            let hit = SearchResultHit {
                 abs_path: PathBuf::from(abs_path),
                 content_blake3,
                 filename,
                 score,
                 badge,
-            });
+            };
+            hits.push((hit, share));
         }
         Ok(hits)
+    }
+
+    /// Files with at least one of the words, in any field.
+    fn any_word_query(&self, sanitized: &str) -> Result<Box<dyn Query>> {
+        let mut parser = QueryParser::for_index(
+            &self.index,
+            vec![
+                self.f_filename_exact,
+                self.f_filename,
+                self.f_folder_path,
+                self.f_geo_provenance,
+                self.f_header,
+                self.f_body,
+            ],
+        );
+        // Exact PLAN.md §3.3 Multi-Field BM25F boosts:
+        parser.set_field_boost(self.f_filename_exact, 5.0);
+        parser.set_field_boost(self.f_filename, 3.0);
+        parser.set_field_boost(self.f_folder_path, 1.5);
+        parser.set_field_boost(self.f_geo_provenance, 2.0);
+        parser.set_field_boost(self.f_header, 2.0);
+        parser.set_field_boost(self.f_body, 1.0);
+
+        let (query, _errs) = parser.parse_query_lenient(sanitized);
+        let mut any_of = vec![query];
+        for word in compound_parts(sanitized) {
+            let inside = RegexQuery::from_pattern(&format!(".*{word}.*"), self.f_filename)?;
+            any_of.push(Box::new(BoostQuery::new(Box::new(inside), COMPOUND_SCORE)));
+        }
+        // The best of them plus a tenth of the rest: BM25 scores above COMPOUND_SCORE hardly move
+        // (the fusion is calibrated on them), and the whole word stays ahead of a part.
+        Ok(Box::new(DisjunctionMaxQuery::with_tie_breaker(any_of, 0.1)))
     }
 }
 
@@ -1264,6 +1295,25 @@ mod tests {
         let with_sep = format!("{fotos}{}", std::path::MAIN_SEPARATOR);
         assert_eq!(idx.search_in("Hund Schnee", 10, &[with_sep]).unwrap().len(), 2);
         assert!(idx.search_in("Hund Schnee", 10, &[root.join("Leer").to_string_lossy().into_owned()]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_hit_knows_how_much_of_the_query_it_covers() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in [("a.txt", "Hund im Schnee"), ("b.txt", "Hund am Strand"), ("c.txt", "Rechnung")] {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        }
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let idx = B3FulltextIndex::build_for_corpus(dir.path(), &repo_root, None).unwrap();
+        let shares = |words: &str| {
+            let mut v: Vec<_> = idx.search_covering("Hund im Schnee", words, 5, &[]).unwrap();
+            v.sort_by(|a, b| a.0.filename.cmp(&b.0.filename));
+            v.into_iter().map(|(_, share)| share).collect::<Vec<_>>()
+        };
+        let all = shares("Hund im Schnee");
+        assert_eq!(all[0], 1.0, "stopwords do not count");
+        assert!(all[1] > 0.0 && all[1] < 0.5, "the common word is worth less than the rare one");
+        assert_eq!(shares(""), [1.0, 1.0]);
     }
 
     #[test]

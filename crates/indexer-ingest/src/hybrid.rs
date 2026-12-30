@@ -11,7 +11,8 @@
 //!                    query-modality gate, combined as noisy-OR of calibrated probabilities
 //! - `S5-mtime`       `S4-calibrated` + time prior on file `mtime` (the naive baseline)
 //! - `S5-priors`      `S4-calibrated` + time prior on content/EXIF date + offline-geo prior +
-//!                    newest first among versions of one document (FEL-256)
+//!                    newest first among versions of one document (FEL-256) + file type prior,
+//!                    keyword hits weighted by the share of the query they cover (FEL-257)
 //! - `S6-rerank-kN`   `S5-priors` + `Qwen3-Reranker-0.6B` over the top-N fused candidates; its
 //!                    calibrated probability replaces the dense bi-encoder evidence of those
 //!                    candidates (BM25 lexical evidence, photo evidence and priors are kept)
@@ -28,7 +29,8 @@ use anyhow::{Context, Result};
 use indexer_core::IndexKey;
 use indexer_os::{current_memory_footprint_bytes, is_network_path};
 use indexer_search::priors::{
-    parse_modality, parse_time, query_place_candidates, time_agreement, QueryModality, TimeHint,
+    parse_file_type, parse_modality, parse_time, query_place_candidates, time_agreement, without_year, FileType,
+    QueryModality, TimeHint,
 };
 use indexer_search::{ascii_fold_lowercase, clean_query_tokens, EmbeddingModelKind, SearchResultHit, SiglipText, SiglipVision, TextEmbedder};
 use serde::{Deserialize, Serialize};
@@ -48,10 +50,13 @@ const PHOTO_SCAN: usize = 3000;
 /// Image evidence of a photo that is mostly text (chat screenshot, receipt). SigLIP pulls short
 /// German queries towards any German text, and these files are found by that text anyway (FEL-237).
 const TEXT_PHOTO_WEIGHT: f32 = 0.2;
+/// The same if the query asks for a picture ("Screenshot …"): then it may well be one of them (FEL-257).
+const TEXT_PHOTO_WEIGHT_ASKED: f32 = 0.5;
 const RRF_K: f32 = 60.0;
 /// Log-odds bonus/penalty of the `S5` priors (fixed, not tuned on dev).
 const TIME_PRIOR_LOGIT: f32 = 1.2;
 const GEO_PRIOR_LOGIT: f32 = 1.0;
+const FILE_TYPE_PRIOR_LOGIT: f32 = 1.2;
 /// Body words stored per file for the cross-encoder (it reads ≤ `RERANK_MAX_DOC_TOKENS` anyway).
 const RERANK_TEXT_WORDS: usize = 300;
 /// Words in a hit's snippet (one UI line plus the preview column).
@@ -90,6 +95,11 @@ impl HybridMode {
         }
     }
 
+    /// The full `S5` system; earlier stages keep their one-variable definition.
+    fn is_s5(self) -> bool {
+        matches!(self, Self::PriorsEvent | Self::Rerank { .. } | Self::Ceiling4b)
+    }
+
     pub fn needs_calibration(self) -> bool {
         !matches!(self, Self::Rrf)
     }
@@ -116,10 +126,14 @@ pub enum Component {
     GeoPrior,
     /// Newest first among versions of one document (FEL-256).
     Versions,
+    /// Bonus for files of the type the query names ("Excel", "slides"; FEL-257).
+    FileTypePrior,
+    /// Keyword evidence weighted by the share of the query it covers (FEL-257).
+    Coverage,
 }
 
 impl Component {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Bm25,
         Self::Dense,
         Self::Photo,
@@ -128,6 +142,8 @@ impl Component {
         Self::TimePrior,
         Self::GeoPrior,
         Self::Versions,
+        Self::FileTypePrior,
+        Self::Coverage,
     ];
 
     pub fn stage_id(self) -> &'static str {
@@ -140,6 +156,8 @@ impl Component {
             Self::TimePrior => "S5-no-time-prior",
             Self::GeoPrior => "S5-no-geo-prior",
             Self::Versions => "S5-no-versions",
+            Self::FileTypePrior => "S5-no-file-type-prior",
+            Self::Coverage => "S5-no-coverage",
         }
     }
 }
@@ -189,8 +207,9 @@ pub struct Calibration {
 
 impl Calibration {
     /// Platt parameters fitted on the public `dev` split (`dev_s6-routed-k5.calibration.json`).
-    /// shortcut: BM25 scores scale with corpus size, so these drift on large personal corpora;
-    /// refit on `eval/personal` dev once it exists (FEL-224).
+    /// Refitting them on the 37 personal `dev` queries ranked no better there (FEL-257), so one set
+    /// serves every corpus. shortcut: BM25 scores scale with corpus size; check again on a library
+    /// far beyond the measured 1,800 files.
     pub fn public_default() -> Self {
         Self {
             params: HashMap::from([
@@ -660,7 +679,7 @@ impl HybridIndex {
         };
         let mut data: HashMap<Channel, Vec<(f32, f32)>> = HashMap::new();
         for (q, relevant) in dev {
-            for (ch, hits) in self.channels(q, None)? {
+            for (ch, hits) in self.channels(q, SearchOpts::default(), None)?.0 {
                 for (hash, score) in hits {
                     let y = if relevant.contains(&hash) { 1.0 } else { 0.0 };
                     data.entry(ch).or_default().push((ch.feature(score), y));
@@ -715,8 +734,17 @@ impl HybridIndex {
     }
 
     /// The three first-stage channels; with a `scope`, each one filters while it searches (no
-    /// over-fetch + post-filter), so a small folder still fills its `CHANNEL_DEPTH`.
-    fn channels(&self, query: &str, scope: Option<&Scope>) -> Result<Vec<(Channel, Vec<(String, f32)>)>> {
+    /// over-fetch + post-filter), so a small folder still fills its `CHANNEL_DEPTH`. Also returns
+    /// which share of the query each BM25 hit covers.
+    #[allow(clippy::type_complexity)]
+    fn channels(
+        &self,
+        query: &str,
+        opts: SearchOpts,
+        scope: Option<&Scope>,
+    ) -> Result<(Vec<(Channel, Vec<(String, f32)>)>, HashMap<String, f32>)> {
+        let words = if self.mode.is_s5() { without_year(query, &self.time_hint(query, opts)) } else { query.to_string() };
+        let words = words.as_str();
         let to_pairs =
             |hits: Vec<SearchResultHit>| hits.into_iter().map(|h| (h.content_blake3, h.score)).collect();
         let allowed = scope.map(|s| &s.allowed);
@@ -727,9 +755,10 @@ impl HybridIndex {
         // SigLIP (ONNX, CPU) runs beside the Qwen3 query embedding (llama.cpp, GPU on macOS), which
         // cannot leave this thread.
         let (bm25, dense, photo_query) = std::thread::scope(|s| -> Result<_> {
-            let photo_query = siglip.map(|e| s.spawn(move || e.embed_text(query)));
+            let photo_query = siglip.map(|e| s.spawn(move || e.embed_text(words)));
             let bm25 = if self.uses(Component::Bm25) {
-                to_pairs(self.b3.search_in(query, CHANNEL_DEPTH, scope.map_or(&[], |s| &s.folders[..]))?)
+                let covering = if self.mode.is_s5() && self.uses(Component::Coverage) { words } else { "" };
+                self.b3.search_covering(query, covering, CHANNEL_DEPTH, scope.map_or(&[], |s| &s.folders[..]))?
             } else {
                 Vec::new()
             };
@@ -741,6 +770,13 @@ impl HybridIndex {
             let photo_query = photo_query.map(|t| t.join().expect("SigLIP thread panicked")).transpose()?;
             Ok((bm25, dense, photo_query))
         })?;
+        let mut coverage: HashMap<String, f32> = HashMap::new();
+        for (h, share) in &bm25 {
+            // Identical copies can differ in name and folder: the best one counts.
+            let best = coverage.entry(h.content_blake3.clone()).or_default();
+            *best = best.max(*share);
+        }
+        let bm25 = to_pairs(bm25.into_iter().map(|(h, _)| h).collect());
         let mut photo = Vec::new();
         if let Some(q) = photo_query {
             let in_scope = |key: u64| allowed.is_none_or(|a| a.contains(&self.photo_keys[key as usize]));
@@ -752,7 +788,7 @@ impl HybridIndex {
             // Text photos get their own places, so they cannot push photos out of the channel.
             photo = plain.into_iter().take(CHANNEL_DEPTH).chain(text.into_iter().take(CHANNEL_DEPTH)).collect();
         }
-        Ok(vec![(Channel::Bm25, bm25), (Channel::Dense, dense), (Channel::Photo, photo)])
+        Ok((vec![(Channel::Bm25, bm25), (Channel::Dense, dense), (Channel::Photo, photo)], coverage))
     }
 
     fn has_text(&self, hash: &str) -> bool {
@@ -766,9 +802,13 @@ impl HybridIndex {
         self.folders.list(prefix, limit)
     }
 
-    /// The modality and time hint the query parser reads from `query` (shown as prior chips).
-    pub fn query_priors(&self, query: &str) -> (QueryModality, TimeHint) {
-        (parse_modality(query), parse_time(query, self.today))
+    /// What the query parser reads from `query` (shown as prior chips).
+    pub fn query_priors(&self, query: &str) -> (QueryModality, Option<FileType>, TimeHint) {
+        (parse_modality(query), parse_file_type(query), parse_time(query, self.today))
+    }
+
+    fn file_type(&self, query: &str, opts: SearchOpts) -> Option<FileType> {
+        if opts.modality_prior && self.uses(Component::FileTypePrior) { parse_file_type(query) } else { None }
     }
 
     fn modality(&self, query: &str, opts: SearchOpts) -> QueryModality {
@@ -805,9 +845,8 @@ impl HybridIndex {
                 tracing::info!("reranked top-{depth} in {} ms (top-1 margin was {margin:.2})", t.elapsed().as_millis());
             }
         }
-        let versions = matches!(self.mode, HybridMode::PriorsEvent | HybridMode::Rerank { .. } | HybridMode::Ceiling4b);
         // A query that names a time wants the version from then, not the newest.
-        if versions && self.uses(Component::Versions) && self.query_priors(query).1.is_empty() {
+        if self.mode.is_s5() && self.uses(Component::Versions) && self.query_priors(query).2.is_empty() {
             newest_version_first(&mut ranked, &self.meta, query);
         }
         let time = self.time_hint(query, opts);
@@ -914,7 +953,7 @@ impl HybridIndex {
         opts: SearchOpts,
         scope: Option<&Scope>,
     ) -> Result<(Vec<(String, f32)>, HashMap<String, Evidence>)> {
-        let channels = self.channels(query, scope)?;
+        let (channels, coverage) = self.channels(query, opts, scope)?;
         let mut fused: HashMap<String, f32> = HashMap::new();
         let mut parts: HashMap<String, Evidence> = HashMap::new();
 
@@ -930,12 +969,13 @@ impl HybridIndex {
                 .as_ref()
                 .context("calibrated hybrid stage used before fit_calibration()")?;
             let modality = self.modality(query, opts);
+            let text_photo = if modality == QueryModality::Photo { TEXT_PHOTO_WEIGHT_ASKED } else { TEXT_PHOTO_WEIGHT };
             // noisy-OR: accumulate Π(1 - g·p) per doc and channel group, convert at the end.
             for (ch, hits) in &channels {
                 let (a, b) = cal.params[ch];
                 let g = ch.gate(modality);
                 for (rank, (h, s)) in hits.iter().enumerate() {
-                    let g = if *ch == Channel::Photo && self.has_text(h) { g * TEXT_PHOTO_WEIGHT } else { g };
+                    let g = if *ch == Channel::Photo && self.has_text(h) { g * text_photo } else { g };
                     // Without calibration: the RRF weight as p. For such small p the noisy-OR is the RRF
                     // sum, and the logit priors keep multiplying the odds.
                     let p = if self.uses(Component::Calibration) {
@@ -952,7 +992,7 @@ impl HybridIndex {
                     });
                     match ch {
                         Channel::Bm25 => {
-                            e.bm25_miss *= 1.0 - g * p;
+                            e.bm25_miss *= 1.0 - g * p * coverage[h];
                             e.bm25_hit = true;
                         }
                         Channel::Dense => e.dense_miss *= 1.0 - g * p,
@@ -962,6 +1002,7 @@ impl HybridIndex {
             }
             let time = self.time_hint(query, opts);
             let places = query_place_candidates(query);
+            let file_type = self.file_type(query, opts);
             for (h, e) in &mut parts {
                 let prior = &mut e.prior;
                 if let Some(meta) = self.meta.get(h) {
@@ -969,10 +1010,13 @@ impl HybridIndex {
                         HybridMode::PriorsMtime => {
                             *prior += TIME_PRIOR_LOGIT * f32::from(time_agreement(&time, meta.mtime_date.as_deref()));
                         }
-                        HybridMode::PriorsEvent | HybridMode::Rerank { .. } | HybridMode::Ceiling4b => {
+                        m if m.is_s5() => {
                             *prior += TIME_PRIOR_LOGIT * f32::from(time_agreement(&time, meta.event_date.as_deref()));
                             if self.uses(Component::GeoPrior) && places.iter().any(|t| meta.places.contains(t)) {
                                 *prior += GEO_PRIOR_LOGIT;
+                            }
+                            if let Some(t) = file_type {
+                                *prior += if t.matches(&meta.filename) { FILE_TYPE_PRIOR_LOGIT } else { -FILE_TYPE_PRIOR_LOGIT };
                             }
                         }
                         _ => {}
@@ -1438,7 +1482,7 @@ mod tests {
         let full = scores(&idx);
         for (c, ch) in [(Component::Bm25, 0), (Component::Dense, 1), (Component::Photo, 2)] {
             idx.leave_out(Some(c));
-            let hits: Vec<bool> = idx.channels(q, None).unwrap().iter().map(|(_, h)| h.is_empty()).collect();
+            let hits: Vec<bool> = idx.channels(q, SearchOpts::default(), None).unwrap().0.iter().map(|(_, h)| h.is_empty()).collect();
             assert_eq!(hits, [ch == 0, ch == 1, ch == 2], "{c:?}");
         }
         idx.leave_out(Some(Component::ModalityGate));
