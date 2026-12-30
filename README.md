@@ -1,16 +1,34 @@
-<p align="center"><img src="crates/lailaps-app/icons/icon.png" width="96" alt=""></p>
+<p align="center">
+  <img src="docs/lailaps.gif" alt="Lailaps, a pixel-art puppy wagging its tail" height="150" align="middle">
+  &nbsp;&nbsp;&nbsp;
+  <img src="docs/logo.png" alt="Lailaps." height="84" align="middle">
+</p>
 
-<h1 align="center">Lailaps</h1>
+<p align="center">
+  <b>Find the file you remember, not the file name you forgot.</b>
+</p>
 
-<p align="center"><b>Find the file you remember, not the file name you forgot.</b><br>
-Search your documents and photos in plain language. Everything runs on your own computer.</p>
+<p align="center">
+  <img src="https://img.shields.io/badge/100%20%25-local-2F6FD6" alt="100 % local">
+  <img src="https://img.shields.io/badge/built%20with-Rust-2F6FD6" alt="Built with Rust">
+  <img src="https://img.shields.io/badge/macOS%2013%2B%20%C2%B7%20Windows%20in%20testing-1e1e1e" alt="macOS 13 or later, Windows in testing">
+</p>
 
-<p align="center"><img src="docs/screenshot.png" width="780" alt="Search window: the query “Hund im Schnee” (dog in the snow) shows matching photos from 2019, with a large preview, the place and the reason for the match."></p>
-<p align="center"><sub>The search window with sample files.</sub></p>
+<p align="center">
+  <a href="#install"><b>Install</b></a> ·
+  <a href="#results">Results</a> ·
+  <a href="#privacy">Privacy</a> ·
+  <a href="#development">Development</a> ·
+  <a href="docs/writeup.md">Technical writeup</a>
+</p>
 
-You remember "the enrolment certificate from the university in Mexico". The file is called `constancia_udg_2024.pdf` and is written in Spanish. You remember "the dog in the snow, 2019". The photo is called `IMG_4021.HEIC`.
+Lailaps searches your documents and photos in plain language, entirely on your own computer. Press a shortcut, type what
+you remember and open the right file from a short, ranked list. Every result shows why it was found. There is no chat and
+no generated answer.
 
-Press a shortcut, type what you remember, press Enter. No chat, no answers made up by a model, just the right file at the top of a short list.
+You remember "the enrolment certificate from the university in Mexico". The file is called `constancia_udg_2024.pdf` and
+is written in Spanish. You remember "the dog in the snow, 2019". The photo is called `IMG_4021.HEIC`. Lailaps is built for
+exactly this gap. It is named after the hound in Greek myth that always caught what it hunted.
 
 ## What you can type
 
@@ -23,19 +41,19 @@ Press a shortcut, type what you remember, press Enter. No chat, no answers made 
 | `Kucehn Rezept` | the cake recipe, despite the typo |
 | `/Photos` + <kbd>Tab</kbd>, `dog on the beach` | only what is in that folder |
 
-It is tested with German, English, Spanish and Portuguese searches.
+Tested with searches in German, English, Spanish and Portuguese.
 
-## Why this one
+## What it reads
 
-- **Private by design.** Searching and indexing make no internet connection. The models (1.1 GB) are downloaded once, during setup, and checked by hash. The index is encrypted, its key stays in your system's key store.
-- **Careful with your files.** It only reads them. Files that look like keys or passwords are skipped, and files that exist only in iCloud or OneDrive are never downloaded.
-- **Fast on a normal laptop.** 95 % of searches take less than 70 ms, with a memory footprint of about 1.1 GB (MacBook Pro M5, 16 GB, 1,800 real files).
-- **Tells you why.** Every result shows what matched: the text, the picture, the file name, the date or the place.
-- **Measured, not guessed.** Each part of the ranking had to prove itself in an ablation study you can rerun with one command.
+- **Documents:** PDF (scans too), Word, PowerPoint, Excel, Markdown, HTML, CSV, text, notebooks and source code
+- **Photos:** JPEG, PNG, HEIC, WebP, TIFF, BMP, by content, place, date and the text in them
+- **Everything else:** by file name and folder
 
-## Does it work?
+**Not yet:** what is said or shown in audio and video, and an English interface (searching works in English, the buttons are German).
 
-How often the right file is the **first** result, 30 searches over 3,000 synthetic files:
+## Results
+
+How often the right file comes first, in 30 searches over 3,000 synthetic files:
 
 | System | Right file first | In the top five |
 | :--- | ---: | ---: |
@@ -46,22 +64,14 @@ How often the right file is the **first** result, 30 searches over 3,000 synthet
 
 Real files are harder: in my own documents and photos, the right file was first for 16 of 37 searches and in the top five for 26.
 
-These are development numbers, the same searches were used to tune the system. The final numbers come from a separate set of searches that has not been touched yet. The [writeup](docs/writeup.md) has the details, including what did **not** help: a reranker made results slower and no better.
+95 % of searches take less than 70 ms, with a memory footprint of about 1.1 GB (MacBook Pro M5, 16 GB, 1,800 real files).
 
-## How it works
+> [!NOTE]
+> These are development numbers: the same searches were used to tune the system. The final numbers will come from a
+> separate set of searches that has not been touched yet.
 
-```
-your files ─► text, OCR, photo date and place ─► keyword index
-                                              ─► text vectors   (Qwen3-Embedding 0.6B)
-              photos                          ─► image vectors  (SigLIP 2)
-
-your words ─► all three at once ─► each score becomes a probability ─► one ranked list
-                                   + date, place and file type you mentioned
-```
-
-Merging the three lists is the hard part, because their scores cannot be compared. Turning each score into a probability first put the right file first in 7 more of the 30 searches than merging by rank (21 instead of 14).
-
-The core is written in Rust and runs on [llama.cpp](https://github.com/ggml-org/llama.cpp), [ONNX Runtime](https://onnxruntime.ai) and [Tantivy](https://github.com/quickwit-oss/tantivy). The window is a small [Tauri](https://tauri.app) app.
+The [technical writeup](docs/writeup.md) covers the method, the ablation study and what did **not** help. A reranker, for
+example, made searches slower and results no better.
 
 ## Install
 
@@ -78,17 +88,36 @@ Then press <kbd>⌥</kbd> <kbd>Space</kbd>. Everything else is in the menu bar, 
 
 A Windows version exists and is being tested.
 
-## What it reads
+## Privacy
 
-- **Documents:** PDF (scans too), Word, PowerPoint, Excel, Markdown, HTML, CSV, text, notebooks and source code
-- **Photos:** JPEG, PNG, HEIC, WebP, TIFF, BMP, by content, place, date and the text in them
-- **Everything else:** by file name and folder
+| What | How it is handled |
+| :--- | :--- |
+| **Network** | Searching and indexing make no internet connection. The models (1.1 GB) are downloaded once, during setup, and checked by hash. |
+| **Index** | Encrypted. The key stays in your system's key store. |
+| **Your files** | Only read, never changed. |
+| **Secrets** | Files that look like keys or passwords are skipped. |
+| **Cloud files** | Files that exist only in iCloud or OneDrive are never downloaded. |
 
-**Not yet:** what is said or shown in audio and video, and an English interface (searching works in English, the buttons are German).
+## How it works
 
-## Reproduce the benchmark
+```
+your files ─► text, OCR, photo date and place ─► keyword index
+                                              ─► text vectors   (Qwen3-Embedding 0.6B)
+              photos                          ─► image vectors  (SigLIP 2)
 
-You need the tools above, [`uv`](https://docs.astral.sh/uv/) and about 10 GB of space. Do not clone into a hidden folder or `/tmp`, or Spotlight will not index the test files.
+your words ─► all three at once ─► each score becomes a probability ─► one ranked list
+                                   + date, place and file type you mentioned
+```
+
+Merging the three lists is the hard part, because their scores cannot be compared. Turning each score into a probability first put the right file first in 7 more of the 30 searches than merging by rank (21 instead of 14).
+
+The core is written in Rust and runs on [llama.cpp](https://github.com/ggml-org/llama.cpp), [ONNX Runtime](https://onnxruntime.ai) and [Tantivy](https://github.com/quickwit-oss/tantivy). The window is a small [Tauri](https://tauri.app) app.
+
+## Development
+
+### Reproduce the benchmark
+
+You need the tools listed under [Install](#install), [`uv`](https://docs.astral.sh/uv/) and about 10 GB of space. Do not clone into a hidden folder or `/tmp`, or Spotlight will not index the test files.
 
 ```bash
 make eval-public
@@ -96,7 +125,7 @@ make eval-public
 
 This generates the synthetic files, runs every stage and writes `eval/public/reports/dev_ablation_table.md`. Some stages need another 5.6 GB of models and are skipped without them: `./target/release/lailaps setup --ceiling`. Method: [eval/PROTOCOL.md](eval/PROTOCOL.md).
 
-## Work on the interface
+### Work on the interface
 
 The interface in `ui/` is plain HTML and JavaScript. Outside the app it answers with sample data:
 
@@ -105,8 +134,9 @@ python3 -m http.server 8765 -d ui     # http://localhost:8765
 cargo test -p lailaps-ipc fixture_matches_contract && node ui/contract.test.mjs
 ```
 
----
+### Contribute
 
-If this finds a file you had given up on, a ⭐ helps other people find the project. If it does **not** find your file, please open an issue and describe the search (without private file names). Those cases are the most useful ones.
+The most useful report is a search that did **not** find your file. Please open an
+[issue](https://github.com/FelixL44/lailaps/issues) and describe the search, without private file names.
 
 <!-- LAUNCH: add a LICENSE file and name it here. -->
