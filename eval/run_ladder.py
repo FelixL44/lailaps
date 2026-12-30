@@ -116,6 +116,10 @@ def run_stage(stage: str, split: str, queries: Path, corpus: Path, dataset: str,
         "--dataset-name", dataset, "--stage", stage, "--split", split,
         "--out-json", str(out), "--out-md", str(out.with_suffix(".md")),
     ]  # fmt: skip
+    # The app ships one calibration for everybody, so the personal set measures exactly that one.
+    # The 4B model (s7) has other scores and needs its own fit.
+    if dataset == "personal" and stage[:2] in ("s4", "s5", "s6"):
+        cmd.append("--shipped-calibration")
     if split != "dev":
         cmd.append("--unlock-frozen-test-split")
     print(f"==> {dataset}/{split}: {stage}", flush=True)

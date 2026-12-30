@@ -23,7 +23,9 @@ This document specifies the evaluation methodology implemented in `crates/indexe
   - if any `test_*` report exists. `RESUME=1` continues a crashed run on the same commit and only runs stages without a report,
   - if a model, a personal query file or a target file is missing, or if Spotlight has not indexed the corpus.
 - `DATASETS=public` leaves the personal set out. Rehearse the personal run on `dev` first: `uv run --project eval --python 3.12 python eval/run_ladder.py --datasets personal --personal-corpus <folder>`.
-- All parameters are fitted on `dev`: Platt calibration and router threshold on every run from the `dev` queries of the same file, also when `test` is evaluated.
+- All parameters are fitted on `dev`, also when `test` is evaluated:
+  - `eval/public`: Platt calibration and router threshold are fitted on every run, from the public `dev` queries.
+  - `eval/personal`: `S4`–`S6` use the calibration that ships in the app (`--shipped-calibration`, fitted on public `dev`), so the numbers describe the product. Refitting on the 37 personal `dev` queries ranked no better there (FEL-257). Only `S7` with the 4B model is fitted on personal `dev`, because its scores have another scale.
 - **Leave-one-out runs on `S5`, not on `S6`:** the reranker is off in the product since FEL-242, so `S5` is the end system.
 - **Uncertainty:** the tables give 95 % bootstrap intervals over queries and paired differences to `S5` with an exact sign test. With 30 `dev` queries one query is 0.033 Recall@1.
 

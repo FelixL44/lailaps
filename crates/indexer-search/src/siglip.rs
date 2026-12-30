@@ -87,6 +87,16 @@ impl SiglipText {
         pooled(&out["pooler_output"])
     }
 
+    /// Whether `typed` looks like a misspelling of `word`: the tokenizer knows common words of many
+    /// languages whole ("sunset", "Kleid") and cuts a typo into more pieces than the word it was
+    /// meant to be. No dictionary needed.
+    pub fn looks_misspelled(&self, typed: &str, word: &str) -> Result<bool> {
+        let pieces = |w: &str| -> Result<u32> {
+            let enc = self.tokenizer.encode(w.to_lowercase(), false).map_err(|e| anyhow!("siglip tokenize: {e}"))?;
+            Ok(enc.get_attention_mask().iter().sum()) // without the padding
+        };
+        Ok(pieces(typed)? > pieces(word)?)
+    }
 }
 
 impl SiglipVision {
@@ -152,6 +162,22 @@ mod tests {
         enc.write_image(&[128; 40 * 20 * 3], 40, 20, image::ExtendedColorType::Rgb8).unwrap();
         let img = open_upright(&p).unwrap();
         assert_eq!((img.width(), img.height()), (20, 40));
+    }
+
+    #[test]
+    fn a_typo_is_told_from_a_word_that_resembles_another() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if !root.join("models/siglip2/text_model_int8.onnx").is_file() {
+            eprintln!("skipping: SigLIP missing");
+            return;
+        }
+        let enc = SiglipText::load(&root).unwrap();
+        for (typed, word) in [("Kucehn", "kuchen"), ("Kündigngsfrist", "kundigungsfrist"), ("Pyhon", "python")] {
+            assert!(enc.looks_misspelled(typed, word).unwrap(), "{typed}");
+        }
+        for (typed, word) in [("Kleid", "klein"), ("sunset", "subset"), ("Statue", "status"), ("Mädchen", "manchen")] {
+            assert!(!enc.looks_misspelled(typed, word).unwrap(), "{typed}");
+        }
     }
 
     /// Real-model check on a synthetic public-corpus photo (skipped without `setup` + corpus).

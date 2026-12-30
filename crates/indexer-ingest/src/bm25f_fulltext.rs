@@ -28,7 +28,7 @@ use indexer_search::{
 use indexer_search::priors::unix_secs_to_ymd;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use tantivy::collector::{DocSetCollector, TopDocs};
+use tantivy::collector::{Count, DocSetCollector, TopDocs};
 use tantivy::query::{BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, Occur, Query, QueryParser, RangeQuery, RegexQuery};
 use tantivy::schema::{
     Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, STORED, STRING,
@@ -638,6 +638,43 @@ impl B3FulltextIndex {
         Ok(hits)
     }
 
+    /// `query` with, behind each misspelled word, the word that was probably meant: one typo away
+    /// and in the most files ("Kucehn" becomes "Kucehn kuchen"). A word that some file contains is
+    /// never misspelled; for the others `is_typo(typed, similar)` decides. The typed word stays, in
+    /// case that is wrong.
+    /// shortcut: one typo per word and never in its first letter, so only that letter's part of the
+    /// vocabulary is read on a keystroke.
+    pub(crate) fn with_similar_words(&self, query: &str, is_typo: impl Fn(&str, &str) -> Result<bool>) -> Result<String> {
+        let searcher = self.reader.searcher();
+        let mut out = query.to_string();
+        for typed in split_raw_identifier_parts(query) {
+            let Some(word) = compound_parts(&typed).pop() else { continue };
+            if searcher.search(&self.any_word_query(&word)?, &Count)? > 0 {
+                continue;
+            }
+            let first: String = word.chars().take(1).collect();
+            let mut similar: HashMap<String, u32> = HashMap::new();
+            for field in [self.f_filename, self.f_folder_path, self.f_geo_provenance, self.f_header, self.f_body] {
+                for segment in searcher.segment_readers() {
+                    let index = segment.inverted_index(field)?;
+                    let mut terms = index.terms().range().ge(first.as_bytes()).into_stream()?;
+                    while terms.advance() && terms.key().starts_with(first.as_bytes()) {
+                        let Ok(term) = std::str::from_utf8(terms.key()) else { continue };
+                        if one_typo_apart(&word, term) {
+                            *similar.entry(term.to_string()).or_default() += terms.value().doc_freq;
+                        }
+                    }
+                }
+            }
+            if let Some((best, _)) = similar.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0))) {
+                if is_typo(&typed, &best)? {
+                    out = out.replacen(&typed, &format!("{typed} {best}"), 1);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Files with at least one of the words, in any field.
     fn any_word_query(&self, sanitized: &str) -> Result<Box<dyn Query>> {
         let mut parser = QueryParser::for_index(
@@ -684,6 +721,22 @@ fn compound_parts(query: &str) -> Vec<String> {
         .map(|w| ascii_fold_lowercase(w))
         .filter(|w| w.chars().count() >= 5 && w.chars().all(char::is_alphabetic) && !is_stopword(w))
         .collect()
+}
+
+/// One letter too many, missing or wrong, or two neighbours swapped.
+fn one_typo_apart(a: &str, b: &str) -> bool {
+    if a.len().abs_diff(b.len()) > char::MAX_LEN_UTF8 {
+        return false;
+    }
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[head..], &b[head..]);
+    let tail = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count();
+    match (&a[..a.len() - tail], &b[..b.len() - tail]) {
+        ([], [_]) | ([_], [] | [_]) => true,
+        ([p, q], [r, s]) => p == s && q == r,
+        _ => false,
+    }
 }
 
 /// All stored `abs_path`s below `folder`: the byte range `[folder/, folder0)` (`0` follows `/`,
@@ -1314,6 +1367,29 @@ mod tests {
         assert_eq!(all[0], 1.0, "stopwords do not count");
         assert!(all[1] > 0.0 && all[1] < 0.5, "the common word is worth less than the rare one");
         assert_eq!(shares(""), [1.0, 1.0]);
+    }
+
+    #[test]
+    fn a_misspelled_word_brings_the_similar_one_along() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in [("a.txt", "Kuchen und Kündigungsfrist"), ("b.txt", "Kuchen"), ("c.txt", "Küchen Kasse 2019")] {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        }
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let idx = B3FulltextIndex::build_for_corpus(dir.path(), &repo_root, None).unwrap();
+        for (typed, searched) in [
+            ("Kucehn backen", "Kucehn kuchen backen"),
+            ("Kuchn", "Kuchn kuchen"),
+            ("Kündigngsfrist", "Kündigngsfrist kundigungsfrist"),
+            ("Kuchen", "Kuchen"),
+            ("Kuhcne", "Kuhcne"),
+            ("Kase 2018", "Kase 2018"),
+        ] {
+            assert_eq!(idx.with_similar_words(typed, |_, _| Ok(true)).unwrap(), searched);
+        }
+        assert_eq!(idx.with_similar_words("Kuchn", |_, _| Ok(false)).unwrap(), "Kuchn");
+        assert!(one_typo_apart("strand", "stand") && one_typo_apart("strasse", "strassen"));
+        assert!(!one_typo_apart("abcd", "badc") && !one_typo_apart("kuchen", "kuchen"));
     }
 
     #[test]

@@ -74,6 +74,19 @@ def test_ladder_resumes_only_missing_stages_and_writes_tables(tmp_path: Path, mo
     assert "`b1`" in (tmp_path / "test_ablation_table.md").read_text()
 
 
+def test_personal_runs_measure_the_shipped_calibration(tmp_path: Path, monkeypatch):
+    cmds = []
+    monkeypatch.setattr(run_ladder.subprocess, "run", lambda cmd, **_: cmds.append(cmd))
+
+    def shipped(dataset, stage):
+        run_ladder.run_stage(stage, "dev", tmp_path, tmp_path, dataset, tmp_path / "r.json")
+        return "--shipped-calibration" in cmds[-1]
+
+    stages = ["b3", "s3-doc-vector", "s4-calibrated", "s5-priors", "s5-loo", "s6-routed-k5", "s7-hybrid-4b"]
+    assert [s for s in stages if shipped("personal", s)] == ["s4-calibrated", "s5-priors", "s5-loo", "s6-routed-k5"]
+    assert not any(shipped("public", s) for s in stages)
+
+
 def test_missing_targets_stop_before_any_real_stage(tmp_path: Path, monkeypatch):
     def oracle(stage, split, queries, corpus, dataset, out):
         assert stage == "oracle"

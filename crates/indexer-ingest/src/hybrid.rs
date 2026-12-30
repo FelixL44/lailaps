@@ -743,6 +743,11 @@ impl HybridIndex {
         opts: SearchOpts,
         scope: Option<&Scope>,
     ) -> Result<(Vec<(Channel, Vec<(String, f32)>)>, HashMap<String, f32>)> {
+        let query = &if self.mode.is_s5() {
+            self.b3.with_similar_words(query, |typed, word| self.siglip()?.looks_misspelled(typed, word))?
+        } else {
+            query.to_string()
+        };
         let words = if self.mode.is_s5() { without_year(query, &self.time_hint(query, opts)) } else { query.to_string() };
         let words = words.as_str();
         let to_pairs =

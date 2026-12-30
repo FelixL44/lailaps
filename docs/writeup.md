@@ -154,7 +154,7 @@ score(file) = logit(1 − Π (1 − g·p)) + priors
 
 Swapping rank fusion for calibrated fusion moves Recall@1 from 0.467 to 0.700 with the same three channels and the same candidates (Recall@20 is 0.967 in both): 9 queries won, 2 lost, p = 0.065. `exact_nav` rises from 0.6 to 1.0. This step also introduces the gate, but leave-one-out shows that the gate alone changes nothing at rank 1. For comparison, each step among the dense stages that fit the budget (`s1` to `s3`) moved Recall@1 by at most one query.
 
-The fit is small: two parameters per channel, 13 to 21 positive examples each (`dev_s5-priors.calibration.json`). It is also the part that transfers worst, since BM25 scores grow with the corpus. The parameters must be refitted on personal `dev` queries before the official personal run.
+The fit is small: two parameters per channel, 13 to 21 positive examples each (`dev_s5-priors.calibration.json`). It is also the part that transfers worst, since BM25 scores grow with the corpus. On the personal `dev` set (37 queries) we compared the shipped parameters with a refit on those queries: the refit was no better (16 hits at rank 1 both times, MRR 0.547 shipped and 0.535 refitted). The personal run therefore uses the shipped parameters, the ones every user gets.
 
 ### 5.2 The modification date is wrong, and using it hurts
 
