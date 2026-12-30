@@ -33,6 +33,7 @@ venv/
 target/
 node_modules/
 dist/
+.archify/
 
 # Secrets & OS metadata
 .env
