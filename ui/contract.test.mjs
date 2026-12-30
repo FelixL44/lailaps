@@ -1,5 +1,5 @@
 // Checks the JS side of the IPC v2 contract: requests built by backend.js and answers from mock.js
-// must have the same shape as fixtures/ipc-v2.json, which `cargo test -p indexer-ipc` checks against Rust.
+// must have the same shape as fixtures/ipc-v2.json, which `cargo test -p lailaps-ipc` checks against Rust.
 // Run: node ui/contract.test.mjs
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -8,12 +8,12 @@ import assert from 'node:assert/strict';
 const require = createRequire(import.meta.url);
 require('./mock.js');
 require('./backend.js');
-const { IndexerMock: mock, Backend: backend } = globalThis;
+const { LailapsMock: mock, Backend: backend } = globalThis;
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/ipc-v2.json', import.meta.url), 'utf8'));
 const byType = list => Object.fromEntries(list.map(m => [m.type, m]));
 const fxReq = byType(fixture.requests), fxResp = byType(fixture.responses);
 
-// Mirrors the serde enums in crates/indexer-ipc/src/lib.rs.
+// Mirrors the serde enums in crates/lailaps-ipc/src/lib.rs.
 const ENUMS = {
   modality: ['photo', 'pdf', 'document', 'spreadsheet', 'slides', 'other'],
   kind: ['filename', 'folder', 'text', 'ocr', 'image_content', 'place', 'date', 'modality', 'provenance'],

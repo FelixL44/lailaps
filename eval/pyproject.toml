@@ -1,7 +1,7 @@
 [project]
-name = "indexer-pur-eval"
+name = "lailaps-eval"
 version = "0.1.0"
-description = "Synthetic public benchmark generator, leak-free evaluation harness helpers, score calibration, and Pareto plots for indexer-pur."
+description = "Synthetic public benchmark generator, leak-free evaluation harness helpers, score calibration, and Pareto plots for lailaps."
 requires-python = ">=3.12"
 dependencies = [
     "blake3>=1.0",

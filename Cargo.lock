@@ -2464,176 +2464,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "indexer-app"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "indexer-core",
- "indexer-ipc",
- "indexer-os",
- "objc2",
- "objc2-app-kit",
- "objc2-foundation",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
- "tauri-plugin-global-shortcut",
- "tauri-plugin-opener",
- "tauri-plugin-single-instance",
- "tempfile",
- "windows",
-]
-
-[[package]]
-name = "indexer-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "clap",
- "futures-util",
- "hex",
- "image",
- "indexer-core",
- "indexer-eval",
- "indexer-ingest",
- "indexer-ipc",
- "indexer-os",
- "indexer-search",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "indexer-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "chacha20poly1305",
- "dirs 5.0.1",
- "flate2",
- "hex",
- "hkdf",
- "indexer-os",
- "libc",
- "memmap2",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror 2.0.21",
- "tracing",
- "zeroize",
-]
-
-[[package]]
-name = "indexer-eval"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "indexer-core",
- "indexer-os",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "indexer-ingest"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "image",
- "indexer-core",
- "indexer-os",
- "indexer-search",
- "lopdf",
- "quick-xml 0.37.5",
- "rayon",
- "regex",
- "serde",
- "serde_json",
- "tantivy",
- "tempfile",
- "thiserror 2.0.21",
- "tracing",
- "usearch",
- "zip",
-]
-
-[[package]]
-name = "indexer-ipc"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "indexer-core",
- "indexer-os",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "indexer-os"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cc",
- "core-foundation 0.9.4",
- "dirs 5.0.1",
- "getrandom 0.2.17",
- "hex",
- "libc",
- "security-framework 2.11.1",
- "serde",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "windows",
- "windows-sys 0.59.0",
- "zeroize",
-]
-
-[[package]]
-name = "indexer-search"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "flate2",
- "image",
- "indexer-core",
- "indexer-os",
- "kamadak-exif",
- "llama-cpp-2",
- "ort",
- "rayon",
- "serde",
- "serde_json",
- "tantivy",
- "tempfile",
- "tokenizers",
- "tracing",
-]
-
-[[package]]
 name = "indexmap"
 version = "1.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2877,6 +2707,176 @@ checksum = "0fbe853b403ae61a04233030ae8a79d94975281ed9770a1f9e246732b534b28d"
 dependencies = [
  "bitflags",
  "serde",
+]
+
+[[package]]
+name = "lailaps-app"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "lailaps-core",
+ "lailaps-ipc",
+ "lailaps-os",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "tauri-plugin-global-shortcut",
+ "tauri-plugin-opener",
+ "tauri-plugin-single-instance",
+ "tempfile",
+ "windows",
+]
+
+[[package]]
+name = "lailaps-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "futures-util",
+ "hex",
+ "image",
+ "lailaps-core",
+ "lailaps-eval",
+ "lailaps-ingest",
+ "lailaps-ipc",
+ "lailaps-os",
+ "lailaps-search",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "lailaps-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "chacha20poly1305",
+ "dirs 5.0.1",
+ "flate2",
+ "hex",
+ "hkdf",
+ "lailaps-os",
+ "libc",
+ "memmap2",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "lailaps-eval"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "lailaps-core",
+ "lailaps-os",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "lailaps-ingest"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "image",
+ "lailaps-core",
+ "lailaps-os",
+ "lailaps-search",
+ "lopdf",
+ "quick-xml 0.37.5",
+ "rayon",
+ "regex",
+ "serde",
+ "serde_json",
+ "tantivy",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "usearch",
+ "zip",
+]
+
+[[package]]
+name = "lailaps-ipc"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "lailaps-core",
+ "lailaps-os",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "lailaps-os"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cc",
+ "core-foundation 0.9.4",
+ "dirs 5.0.1",
+ "getrandom 0.2.17",
+ "hex",
+ "libc",
+ "security-framework 2.11.1",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "windows",
+ "windows-sys 0.59.0",
+ "zeroize",
+]
+
+[[package]]
+name = "lailaps-search"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "image",
+ "kamadak-exif",
+ "lailaps-core",
+ "lailaps-os",
+ "llama-cpp-2",
+ "ort",
+ "rayon",
+ "serde",
+ "serde_json",
+ "tantivy",
+ "tempfile",
+ "tokenizers",
+ "tracing",
 ]
 
 [[package]]

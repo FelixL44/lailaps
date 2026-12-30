@@ -42,7 +42,7 @@
       if (resp.type === 'error') return fail(resp.message, id);
       if (id !== S.reqId) return; // an answer to older input
       S.last = resp; render();
-    }, () => fail('Der Suchdienst antwortet nicht. Läuft indexer-pur?', id));
+    }, () => fail('Der Suchdienst antwortet nicht. Läuft lailaps?', id));
   }
   function fail(message, id) { if (id !== S.reqId) return; S.error = message; render(); }
 

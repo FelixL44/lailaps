@@ -20,7 +20,7 @@ from compare_reports import render_comparison_markdown
 from personal_tools import PRUNED_DIRS
 
 REPO = Path(__file__).resolve().parent.parent
-BINARY = REPO / "target/release" / ("indexer-pur.exe" if sys.platform == "win32" else "indexer-pur")
+BINARY = REPO / "target/release" / ("lailaps.exe" if sys.platform == "win32" else "lailaps")
 LADDER = [
     "oracle", "b0", "b1", "b2", "b3",
     "s1", "s2-1024", "s2-512", "s3-doc-vector", "s3-split-context",
@@ -133,8 +133,8 @@ def preflight(dataset: str, split: str, corpus: Path) -> list[str]:
     for stage in [*LADDER, LOO]:
         if missing := missing_models(stage):
             if split == "test":
-                raise SystemExit(f"{stage} needs {', '.join(missing)}: `indexer-pur setup --ceiling`")
-            print(f"    skipping {stage}: {', '.join(missing)} not downloaded (`indexer-pur setup --ceiling`)")
+                raise SystemExit(f"{stage} needs {', '.join(missing)}: `lailaps setup --ceiling`")
+            print(f"    skipping {stage}: {', '.join(missing)} not downloaded (`lailaps setup --ceiling`)")
         else:
             stages.append(stage)
     # A half-indexed personal folder cannot be told from one with file types Spotlight ignores.

@@ -104,7 +104,7 @@ wheels = [
 ]
 
 [[package]]
-name = "indexer-pur-eval"
+name = "lailaps-eval"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [

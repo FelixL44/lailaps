@@ -4,4 +4,4 @@
 
 - **Source:** https://www.geonames.org/ (`https://download.geonames.org/export/dump/`)
 - **License:** Creative Commons Attribution 4.0 International ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/))
-- **Purpose in `indexer-pur`:** 100% offline EXIF GPS reverse geocoding (`< 0.1 ms`, zero network calls at runtime) resolving coordinates to city, region (`admin1`), and multilingual country names (DE/EN/ES/PT).
+- **Purpose in `lailaps`:** 100% offline EXIF GPS reverse geocoding (`< 0.1 ms`, zero network calls at runtime) resolving coordinates to city, region (`admin1`), and multilingual country names (DE/EN/ES/PT).

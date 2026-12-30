@@ -357,6 +357,7 @@ def build_exif_bytes(
             extra_blocks.append(0)
         return off
 
+    # Old project name, also in the PDF /Producer above: the qrels refer to these files by hash.
     make_bytes = b"IndexerPurCam\x00"
     make_off = alloc(make_bytes)
     ifd0_entries.append((0x010F, 2, len(make_bytes), struct.pack("<I", make_off)))

@@ -1,14 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/indexer-os",
-    "crates/indexer-core",
-    "crates/indexer-search",
-    "crates/indexer-ingest",
-    "crates/indexer-eval",
-    "crates/indexer-ipc",
-    "crates/indexer-cli",
-    "crates/indexer-app",
+    "crates/lailaps-os",
+    "crates/lailaps-core",
+    "crates/lailaps-search",
+    "crates/lailaps-ingest",
+    "crates/lailaps-eval",
+    "crates/lailaps-ipc",
+    "crates/lailaps-cli",
+    "crates/lailaps-app",
 ]
 
 [workspace.package]

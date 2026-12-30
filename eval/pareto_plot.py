@@ -13,7 +13,7 @@ import numpy as np
 from compare_reports import bootstrap_ci
 
 # `phys_footprint` leaves out memory-mapped GGUF weights, which would make the 4B model look free.
-# Sizes in MiB from crates/indexer-core/src/artifacts.rs.
+# Sizes in MiB from crates/lailaps-core/src/artifacts.rs.
 GGUF_MIB = {"s1": 605.2, "s2": 609.5, "s3": 609.5, "s4": 609.5, "s5": 609.5, "s6": 1219.1, "s7": 4081.4}
 
 SHIPPED = "s5-priors"  # always labelled

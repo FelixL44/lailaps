@@ -36,7 +36,7 @@ VALID_LANGS = ("de", "en", "es", "pt")
 
 PRUNED_DIRS = {
     ".git",
-    ".indexer",
+    ".lailaps",
     "node_modules",
     ".venv",
     "venv",

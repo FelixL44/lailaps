@@ -1,6 +1,6 @@
-<p align="center"><img src="crates/indexer-app/icons/icon.png" width="96" alt=""></p>
+<p align="center"><img src="crates/lailaps-app/icons/icon.png" width="96" alt=""></p>
 
-<h1 align="center">Indexer Pur</h1>
+<h1 align="center">Lailaps</h1>
 
 <p align="center"><b>Find the file you remember, not the file name you forgot.</b><br>
 Search your documents and photos in plain language. Everything runs on your own computer.</p>
@@ -42,7 +42,7 @@ How often the right file is the **first** result, 30 searches over 3,000 synthet
 | Spotlight, with filler words removed | 6 of 30 | 6 of 30 |
 | Full-text search with OCR | 11 of 30 | 12 of 30 |
 | Text, meaning and photos, simply merged by rank | 14 of 30 | 25 of 30 |
-| **Indexer Pur** | **22 of 30** | **29 of 30** |
+| **Lailaps** | **22 of 30** | **29 of 30** |
 
 Real files are harder: in my own documents and photos, the right file was first for 16 of 37 searches and in the top five for 26.
 
@@ -71,7 +71,7 @@ There is no public download yet. To build the Mac app (Apple silicon, macOS 13 o
 
 ```bash
 make setup   # builds the program and downloads the models, once
-make app     # installs "Indexer Pur.app" into /Applications
+make app     # installs "Lailaps.app" into /Applications
 ```
 
 Then press <kbd>⌥</kbd> <kbd>Space</kbd>. Everything else is in the menu bar, under the magnifier.
@@ -94,7 +94,7 @@ You need the tools above, [`uv`](https://docs.astral.sh/uv/) and about 10 GB of 
 make eval-public
 ```
 
-This generates the synthetic files, runs every stage and writes `eval/public/reports/dev_ablation_table.md`. Some stages need another 5.6 GB of models and are skipped without them: `./target/release/indexer-pur setup --ceiling`. Method: [eval/PROTOCOL.md](eval/PROTOCOL.md).
+This generates the synthetic files, runs every stage and writes `eval/public/reports/dev_ablation_table.md`. Some stages need another 5.6 GB of models and are skipped without them: `./target/release/lailaps setup --ceiling`. Method: [eval/PROTOCOL.md](eval/PROTOCOL.md).
 
 ## Work on the interface
 
@@ -102,7 +102,7 @@ The interface in `ui/` is plain HTML and JavaScript. Outside the app it answers 
 
 ```bash
 python3 -m http.server 8765 -d ui     # http://localhost:8765
-cargo test -p indexer-ipc fixture_matches_contract && node ui/contract.test.mjs
+cargo test -p lailaps-ipc fixture_matches_contract && node ui/contract.test.mjs
 ```
 
 ---

@@ -9,7 +9,7 @@ eval/public/corpus/
 eval/public/screenshots/corpus/
 
 # Local indexes, caches, and model weights
-.indexer/
+.lailaps/
 data/
 models/
 *.gguf

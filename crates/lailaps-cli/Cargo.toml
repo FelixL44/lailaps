@@ -1,0 +1,36 @@
+[package]
+name = "lailaps-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lailaps"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64 = "0.22"
+clap.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+lailaps-core = { path = "../lailaps-core" }
+lailaps-eval = { path = "../lailaps-eval" }
+lailaps-ingest = { path = "../lailaps-ingest" }
+lailaps-ipc = { path = "../lailaps-ipc" }
+lailaps-os = { path = "../lailaps-os" }
+lailaps-search = { path = "../lailaps-search" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+[lints]
+workspace = true

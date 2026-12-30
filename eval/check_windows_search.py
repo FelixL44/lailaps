@@ -1,8 +1,8 @@
 """Real search on Windows, end to end (CI, FEL-203): build the index, start the daemon, ask it all
 public `dev` queries over the Named Pipe, change a file while it runs, shut it down.
 
-Usage: check_windows_search.py <indexer-pur.exe> <benchmark dir with corpus/ and queries.jsonl>
-Needs the models (`indexer-pur setup`). Synthetic data only.
+Usage: check_windows_search.py <lailaps.exe> <benchmark dir with corpus/ and queries.jsonl>
+Needs the models (`lailaps setup`). Synthetic data only.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ import blake3
 # The Mac finds 30 of 30 with the same files. Windows reads scans with another engine (on the CI
 # runner with English only), so a few may be missed; more than that is a defect.
 MIN_FOUND = 25
-PIPE = rf"\\.\pipe\indexer-pur-{os.environ.get('USERNAME', '')}"
+PIPE = rf"\\.\pipe\lailaps-{os.environ.get('USERNAME', '')}"
 
 
 def ask(request: dict) -> dict:

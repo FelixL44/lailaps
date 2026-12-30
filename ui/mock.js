@@ -1,4 +1,4 @@
-// Mock daemon: answers `search` and `list_folders` with the IPC v2 shapes from crates/indexer-ipc
+// Mock daemon: answers `search` and `list_folders` with the IPC v2 shapes from crates/lailaps-ipc
 // (checked against fixtures/ipc-v2.json by contract.test.mjs). Synthetic files only, no real data.
 // shortcut: ranking is a toy keyword scorer, replace by the real daemon once FEL-229 lands.
 (function (root) {
@@ -171,5 +171,5 @@
   }
 
   // two pinned example files so the empty-field view has something to show
-  root.IndexerMock = { handle, thumbUrl, examplePins: () => [ITEMS[10], ITEMS[15]].map(it => toHit(it, { s: 0, reasons: [] })) };
+  root.LailapsMock = { handle, thumbUrl, examplePins: () => [ITEMS[10], ITEMS[15]].map(it => toHit(it, { s: 0, reasons: [] })) };
 })(typeof window !== 'undefined' ? window : globalThis);

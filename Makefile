@@ -1,19 +1,19 @@
 .PHONY: build setup verify test verify-sandbox corpus-public eval-public eval-baselines eval-final eval-dense eval-hybrid eval-screenshots app
 
 build:
-	cargo build --release -p indexer-cli
+	cargo build --release -p lailaps-cli
 
 # Mac app: builds, signs and installs it. Quit it first, a running app would keep its old daemon.
 app:
-	@! pgrep -xq indexer-pur-app || { echo "Indexer Pur läuft noch. Bitte über das Symbol in der Menüleiste beenden."; exit 1; }
-	crates/indexer-app/macos/bundle.sh /Applications
+	@! pgrep -xq lailaps-app || { echo "Lailaps läuft noch. Bitte über das Symbol in der Menüleiste beenden."; exit 1; }
+	crates/lailaps-app/macos/bundle.sh /Applications
 
 setup: build
-	./target/release/indexer-pur setup
+	./target/release/lailaps setup
 
 verify: build
-	./target/release/indexer-pur setup --verify-only
-	./target/release/indexer-pur verify --ephemeral-key
+	./target/release/lailaps setup --verify-only
+	./target/release/lailaps verify --ephemeral-key
 
 test:
 	cargo test --workspace
@@ -21,12 +21,12 @@ test:
 
 verify-sandbox: build
 	sandbox-exec -p '(version 1) (allow default) (deny network-outbound) (allow network-outbound (local unix-socket))' \
-		./target/release/indexer-pur sandbox-selftest --expect-network-blocked
+		./target/release/lailaps sandbox-selftest --expect-network-blocked
 
 corpus-public:
 	uv run --project eval --python 3.12 python eval/make_messy_corpus.py --target-files 3000
 
-# FEL-204: the whole ladder B0-S7 plus leave-one-out on `dev`. S1, S6 and S7 need `indexer-pur setup --ceiling`
+# FEL-204: the whole ladder B0-S7 plus leave-one-out on `dev`. S1, S6 and S7 need `lailaps setup --ceiling`
 # (+5.6 GB) and are skipped without it.
 eval-public: setup
 	@test -d eval/public/corpus || uv run --project eval --python 3.12 python eval/make_messy_corpus.py --target-files 3000
@@ -42,35 +42,35 @@ eval-final: build
 
 eval-baselines: build
 	@test -d eval/public/corpus || uv run --project eval --python 3.12 python eval/make_messy_corpus.py --target-files 3000
-	./target/release/indexer-pur eval \
+	./target/release/lailaps eval \
 		--queries eval/public/queries.jsonl \
 		--corpus eval/public/corpus \
 		--stage oracle \
 		--split dev \
 		--out-md eval/public/reports/dev_oracle.md \
 		--out-json eval/public/reports/dev_oracle.json
-	./target/release/indexer-pur eval \
+	./target/release/lailaps eval \
 		--queries eval/public/queries.jsonl \
 		--corpus eval/public/corpus \
 		--stage b0 \
 		--split dev \
 		--out-md eval/public/reports/dev_b0.md \
 		--out-json eval/public/reports/dev_b0.json
-	./target/release/indexer-pur eval \
+	./target/release/lailaps eval \
 		--queries eval/public/queries.jsonl \
 		--corpus eval/public/corpus \
 		--stage b1 \
 		--split dev \
 		--out-md eval/public/reports/dev_b1.md \
 		--out-json eval/public/reports/dev_b1.json
-	./target/release/indexer-pur eval \
+	./target/release/lailaps eval \
 		--queries eval/public/queries.jsonl \
 		--corpus eval/public/corpus \
 		--stage b2 \
 		--split dev \
 		--out-md eval/public/reports/dev_b2.md \
 		--out-json eval/public/reports/dev_b2.json
-	./target/release/indexer-pur eval \
+	./target/release/lailaps eval \
 		--queries eval/public/queries.jsonl \
 		--corpus eval/public/corpus \
 		--stage b3 \
@@ -89,12 +89,12 @@ eval-baselines: build
 		--out-md eval/public/reports/spotlight_spotcheck_dev.md
 
 
-# FEL-200: S1–S3 dense text ablation (`s1` needs bge-m3 from `indexer-pur setup --ceiling`)
+# FEL-200: S1–S3 dense text ablation (`s1` needs bge-m3 from `lailaps setup --ceiling`)
 DENSE_STAGES := s1 s2-1024 s2-512 s3-doc-vector s3-split-context
 eval-dense: build
 	@test -d eval/public/corpus || uv run --project eval --python 3.12 python eval/make_messy_corpus.py --target-files 3000
 	for s in $(DENSE_STAGES); do \
-		./target/release/indexer-pur eval --queries eval/public/queries.jsonl --corpus eval/public/corpus \
+		./target/release/lailaps eval --queries eval/public/queries.jsonl --corpus eval/public/corpus \
 			--stage $$s --split dev --out-md eval/public/reports/dev_$$s.md --out-json eval/public/reports/dev_$$s.json || exit 1; \
 	done
 	uv run --project eval --python 3.12 python eval/compare_reports.py \
@@ -106,7 +106,7 @@ HYBRID_STAGES := s4-rrf s4-calibrated s5-mtime s5-priors s6-rerank-k5 s6-rerank-
 eval-hybrid: build
 	@test -d eval/public/corpus || uv run --project eval --python 3.12 python eval/make_messy_corpus.py --target-files 3000
 	for s in $(HYBRID_STAGES); do \
-		./target/release/indexer-pur eval --queries eval/public/queries.jsonl --corpus eval/public/corpus \
+		./target/release/lailaps eval --queries eval/public/queries.jsonl --corpus eval/public/corpus \
 			--stage $$s --split dev --out-md eval/public/reports/dev_$$s.md --out-json eval/public/reports/dev_$$s.json || exit 1; \
 	done
 	uv run --project eval --python 3.12 python eval/compare_reports.py \
@@ -117,6 +117,6 @@ eval-hybrid: build
 # FEL-237: photos vs. chat screenshots, with the shipped calibration
 eval-screenshots: build
 	@test -d eval/public/screenshots/corpus || uv run --project eval --python 3.12 python eval/make_screenshot_corpus.py
-	./target/release/indexer-pur eval --queries eval/public/screenshots/queries.jsonl --corpus eval/public/screenshots/corpus \
+	./target/release/lailaps eval --queries eval/public/screenshots/queries.jsonl --corpus eval/public/screenshots/corpus \
 		--stage s5-priors --shipped-calibration --dataset-name screenshots \
 		--out-md eval/public/reports/screenshots_s5-priors.md --out-json eval/public/reports/screenshots_s5-priors.json

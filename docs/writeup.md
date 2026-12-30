@@ -312,7 +312,7 @@ Two rows look like gains, but they are one and two queries on the synthetic set 
 make eval-public
 ```
 
-builds the binary, downloads the pinned models, generates the corpus and writes the tables of Section 4. It was checked from a fresh clone on macOS with models that were already on disk. `S1`, `S6` and `S7` need models the product does not use (5.6 GB, `./target/release/indexer-pur setup --ceiling`) and are skipped without them.
+builds the binary, downloads the pinned models, generates the corpus and writes the tables of Section 4. It was checked from a fresh clone on macOS with models that were already on disk. `S1`, `S6` and `S7` need models the product does not use (5.6 GB, `./target/release/lailaps setup --ceiling`) and are skipped without them.
 
 ## 11. Sources
 
@@ -328,7 +328,7 @@ All paths are relative to `eval/public/reports/`.
 | Effect of the caption prefix, 5.4 | `dev_s5-priors_at-9322430.json`; before: `git show 9e831f6:eval/public/reports/dev_s5-priors.json` |
 | First reranker version (`exact_nav` 0.2), 7 | `git show 6afd4e9:eval/public/reports/dev_s6-rerank-k20.json` |
 | Earlier p95 values of `S5`, 8 | `git log -p -- eval/public/reports/dev_s5-priors.json` |
-| Model sizes | `crates/indexer-core/src/artifacts.rs` |
+| Model sizes | `crates/lailaps-core/src/artifacts.rs` |
 
 The personal numbers in 5.1, 5.5 and 7 come from reports that stay on the author's device, because they belong to private files. The public and screenshot numbers in 5.5 and in the table of dropped ideas in 7 were measured in the same sessions and are not in the repository yet.
 
