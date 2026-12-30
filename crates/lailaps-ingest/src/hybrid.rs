@@ -12,7 +12,8 @@
 //! - `S5-mtime`       `S4-calibrated` + time prior on file `mtime` (the naive baseline)
 //! - `S5-priors`      `S4-calibrated` + time prior on content/EXIF date + offline-geo prior +
 //!                    newest first among versions of one document (FEL-256) + file type prior,
-//!                    keyword hits weighted by the share of the query they cover (FEL-257)
+//!                    keyword hits weighted by the share of the query they cover (FEL-257),
+//!                    a number or code found exactly as typed is strong evidence (FEL-259)
 //! - `S6-rerank-kN`   `S5-priors` + `Qwen3-Reranker-0.6B` over the top-N fused candidates; its
 //!                    calibrated probability replaces the dense bi-encoder evidence of those
 //!                    candidates (BM25 lexical evidence, photo evidence and priors are kept)
@@ -57,6 +58,9 @@ const RRF_K: f32 = 60.0;
 const TIME_PRIOR_LOGIT: f32 = 1.2;
 const GEO_PRIOR_LOGIT: f32 = 1.0;
 const FILE_TYPE_PRIOR_LOGIT: f32 = 1.2;
+/// Keyword evidence of a file that holds a number or code of the query exactly as typed, at least.
+/// One hit in a text reads as p ≈ 0 in the calibration, so similar files came first (FEL-259).
+const CODE_P: f32 = 0.9;
 /// Body words stored per file for the cross-encoder (it reads ≤ `RERANK_MAX_DOC_TOKENS` anyway).
 const RERANK_TEXT_WORDS: usize = 300;
 /// Words in a hit's snippet (one UI line plus the preview column).
@@ -975,6 +979,7 @@ impl HybridIndex {
                 .context("calibrated hybrid stage used before fit_calibration()")?;
             let modality = self.modality(query, opts);
             let text_photo = if modality == QueryModality::Photo { TEXT_PHOTO_WEIGHT_ASKED } else { TEXT_PHOTO_WEIGHT };
+            let with_code = if self.mode.is_s5() && self.uses(Component::Calibration) { self.b3.files_with_code(query)? } else { HashSet::new() };
             // noisy-OR: accumulate Π(1 - g·p) per doc and channel group, convert at the end.
             for (ch, hits) in &channels {
                 let (a, b) = cal.params[ch];
@@ -997,6 +1002,7 @@ impl HybridIndex {
                     });
                     match ch {
                         Channel::Bm25 => {
+                            let p = if with_code.contains(h) { p.max(CODE_P) } else { p };
                             e.bm25_miss *= 1.0 - g * p * coverage[h];
                             e.bm25_hit = true;
                         }

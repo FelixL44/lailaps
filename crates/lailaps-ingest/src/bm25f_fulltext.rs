@@ -675,8 +675,43 @@ impl B3FulltextIndex {
         Ok(out)
     }
 
+    /// Content hashes of the files that hold a number or code of the query exactly as typed
+    /// ("4711-22", "RE-90817"), unless too many do: then it is no code. A year is a time, not a code.
+    pub(crate) fn files_with_code(&self, query: &str) -> Result<HashSet<String>> {
+        let searcher = self.reader.searcher();
+        let mut out = HashSet::new();
+        for word in sanitize_query_for_bm25f(query).split_whitespace() {
+            let digits = word.chars().filter(char::is_ascii_digit).count();
+            let year = word.len() == 4 && digits == 4 && (word.starts_with("19") || word.starts_with("20"));
+            if digits < 3 || year {
+                continue;
+            }
+            // The parser turns the parts of one word ("4711", "22") into a phrase.
+            let docs = searcher.search(&self.parse(word), &DocSetCollector)?;
+            if docs.len() > CODE_MAX_FILES {
+                continue;
+            }
+            for addr in docs {
+                let doc: TantivyDocument = searcher.doc(addr)?;
+                out.extend(doc.get_first(self.f_blake3).and_then(|v| v.as_str()).map(str::to_string));
+            }
+        }
+        Ok(out)
+    }
+
     /// Files with at least one of the words, in any field.
     fn any_word_query(&self, sanitized: &str) -> Result<Box<dyn Query>> {
+        let mut any_of = vec![self.parse(sanitized)];
+        for word in compound_parts(sanitized) {
+            let inside = RegexQuery::from_pattern(&format!(".*{word}.*"), self.f_filename)?;
+            any_of.push(Box::new(BoostQuery::new(Box::new(inside), COMPOUND_SCORE)));
+        }
+        // The best of them plus a tenth of the rest: BM25 scores above COMPOUND_SCORE hardly move
+        // (the fusion is calibrated on them), and the whole word stays ahead of a part.
+        Ok(Box::new(DisjunctionMaxQuery::with_tie_breaker(any_of, 0.1)))
+    }
+
+    fn parse(&self, sanitized: &str) -> Box<dyn Query> {
         let mut parser = QueryParser::for_index(
             &self.index,
             vec![
@@ -696,17 +731,12 @@ impl B3FulltextIndex {
         parser.set_field_boost(self.f_header, 2.0);
         parser.set_field_boost(self.f_body, 1.0);
 
-        let (query, _errs) = parser.parse_query_lenient(sanitized);
-        let mut any_of = vec![query];
-        for word in compound_parts(sanitized) {
-            let inside = RegexQuery::from_pattern(&format!(".*{word}.*"), self.f_filename)?;
-            any_of.push(Box::new(BoostQuery::new(Box::new(inside), COMPOUND_SCORE)));
-        }
-        // The best of them plus a tenth of the rest: BM25 scores above COMPOUND_SCORE hardly move
-        // (the fusion is calibrated on them), and the whole word stays ahead of a part.
-        Ok(Box::new(DisjunctionMaxQuery::with_tie_breaker(any_of, 0.1)))
+        parser.parse_query_lenient(sanitized).0
     }
 }
+
+/// A number that more files contain does not tell them apart ("100").
+const CODE_MAX_FILES: usize = 20;
 
 /// BM25 score for a file name that holds a query word, also inside a longer word. The shipped
 /// calibration reads it as p ≈ 0.1: ahead of unrelated files, behind a file named like the query.
@@ -1367,6 +1397,36 @@ mod tests {
         assert_eq!(all[0], 1.0, "stopwords do not count");
         assert!(all[1] > 0.0 && all[1] < 0.5, "the common word is worth less than the rare one");
         assert_eq!(shares(""), [1.0, 1.0]);
+    }
+
+    #[test]
+    fn a_code_finds_only_the_files_that_hold_it_as_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in [
+            ("a.txt", "Rechnung Nr. 4711-22 vom Mai 2024"),
+            ("b.txt", "Rechnung Nr. 22-4711 vom Mai 2024"),
+            ("RE-90817.txt", "Angebot"),
+        ] {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        }
+        for i in 0..=CODE_MAX_FILES {
+            std::fs::write(dir.path().join(format!("n{i}.txt")), format!("Seite{i} kostet 100 Euro")).unwrap();
+        }
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let idx = B3FulltextIndex::build_for_corpus(dir.path(), &repo_root, None).unwrap();
+        let hash = |name: &str| compute_file_blake3_hex(&dir.path().join(name)).unwrap().0;
+        for (query, files) in [
+            ("4711-22", vec!["a.txt"]),
+            ("Rechnung 4711-22", vec!["a.txt"]),
+            ("90817", vec!["RE-90817.txt"]),
+            ("4711", vec!["a.txt", "b.txt"]),
+            ("4711-23", vec![]),
+            ("Rechnung 2024", vec![]),
+            ("Seite 22", vec![]),
+            ("100 Euro", vec![]),
+        ] {
+            assert_eq!(idx.files_with_code(query).unwrap(), files.into_iter().map(hash).collect(), "{query}");
+        }
     }
 
     #[test]

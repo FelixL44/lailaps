@@ -58,7 +58,7 @@ More personal `dev` queries are being collected after the split was locked. They
 
 **Three channels.**
 
-- *BM25F* over file name, folder, place and download origin, a header with title and date, and body. Query words of five letters or more also match inside longer words of a file name, which German compounds need. If no file contains a word and it looks like a typo, the closest word in the index is added to the query (5.5).
+- *BM25F* over file name, folder, place and download origin, a header with title and date, and body. Query words of five letters or more also match inside longer words of a file name, which German compounds need. If no file contains a word and it looks like a typo, the closest word in the index is added to the query (5.5). A number or code that a file holds exactly as typed counts as strong evidence (5.5).
 - *Dense text*: Qwen3-Embedding-0.6B (Q8, 1024 dimensions). Every chunk starts with a header made from the content: language, detected date, first two lines. File names stay out of the vectors, so a rename needs no new embedding.
 - *Photos*: SigLIP 2 base. The query goes through the text tower as `a photo of <query>` and is compared with every image vector.
 
@@ -224,6 +224,17 @@ Three queries were won at rank 1 and none lost (p = 0.25), so this is a directio
 
 **Typos hurt every channel.** One artificial typo per query lowers the hits at rank 1 from 16 to 14 (personal), 22 to 21 (public) and 16 to 10 (screenshots), because the embedding models read the misspelled word too. With the closest indexed word added next to the typed one, these become 15, 23 and 13. Correctly spelled queries keep their hits at rank 1; one personal target drops out of the top 20. The difficult part is to leave correct words alone. Of 132 correct everyday words, 28 got a wrong addition at first. The check that brought this down to 6 uses the photo model's tokenizer: a misspelled word usually breaks into more pieces than the word that was meant.
 
+**Numbers and codes could hardly be found.** No `dev` query is an invoice or customer number, so neither set showed this. A separate test did: 100 codes that occur in exactly one file, each used as the whole query. The calibration reads a single keyword hit in a text as p ≈ 0, so files that merely looked similar came first. Now a file that holds the typed code gets a keyword probability of at least 0.9. A code has three or more digits, is not a year and occurs in at most 20 files.
+
+| Artificial code queries (100 each) | R@1 before | R@1 after | R@5 before | R@5 after |
+| :--- | ---: | ---: | ---: | ---: |
+| Code, personal files, one per file | 6 | 73 | 8 | 90 |
+| Word and code, personal files | 26 | 98 | 35 | 98 |
+| Code, public files | 18 | 99 | 31 | 99 |
+| Word and code, public files | 25 | 98 | 42 | 98 |
+
+The codes were drawn from the indexed text, so this tests the ranking and not the text recognition. On all three `dev` sets every query keeps its rank within the top 10. That makes the rule an exception: we otherwise adopt only what improves the personal `dev` queries, and this one cannot, because they contain no codes.
+
 **The components do not matter equally on both sets.** Leave-one-out on the personal queries, before the typo step:
 
 | Without | R@1 | R@5 | MRR@10 |
@@ -282,6 +293,20 @@ There is a plausible reason. The reranker reads text, and half of the remaining 
 | Body weight 0.5 instead of 1 | 16 | 24 |
 
 Two rows look like gains, but they are one and two queries on the synthetic set (p = 1.0 and 0.5) and none on the real files, so neither was adopted. A separate vector for file and folder names, names inside the embedded text and a longer photo candidate list did not help either.
+
+Five more ideas, taken from other local search tools, were measured later on 100 personal `dev` queries (42 at rank 1, 71 in the top five):
+
+| Idea | R@1 (from 42) | R@5 (from 71) |
+| :--- | ---: | ---: |
+| Words count double and meaning half if the query contains a code | 42 | 71 |
+| A word no file contains also matches longer words that start with it | 42 | 71 |
+| Confusable characters in codes (0/O, 2/Z) are tried as well | 42 | 71 |
+| Keyword hits count only if every word occurs, unless no file has them all | 42 | 71 |
+| The same without that exception | 41 | 68 |
+| Vector scores measured as distance from the query's average | 35 | 58 |
+| The same in standard deviations | 37 | 56 |
+
+The first and third concern codes, which these queries do not contain. The first led to the rule in 5.5.
 
 **LLM query rewriting was not run.** It was planned as part of `S7` and would need several more gigabytes of memory.
 
