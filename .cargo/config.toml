@@ -1,0 +1,4 @@
+# Without this, the C and C++ libraries are built for the macOS of this machine and may crash on an older one.
+# 13.4 is the minimum of the prebuilt ONNX Runtime. Keep in step with LSMinimumSystemVersion in Info.plist.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "13.4"

@@ -1,4 +1,4 @@
-.PHONY: build setup verify test verify-sandbox corpus-public eval-public eval-baselines eval-final eval-dense eval-hybrid eval-screenshots app
+.PHONY: build dmg setup verify test verify-sandbox corpus-public eval-public eval-baselines eval-final eval-dense eval-hybrid eval-screenshots app
 
 build:
 	cargo build --release -p lailaps-cli
@@ -7,6 +7,11 @@ build:
 app:
 	@! pgrep -xq lailaps-app || { echo "Lailaps läuft noch. Bitte über das Symbol in der Menüleiste beenden."; exit 1; }
 	crates/lailaps-app/macos/bundle.sh /Applications
+
+# Mac download: target/dmg/Lailaps-<version>.dmg, signed and checked by Apple.
+#   make dmg NOTARY_PROFILE=<profile from `xcrun notarytool store-credentials`>
+dmg:
+	NOTARY_PROFILE="$(NOTARY_PROFILE)" crates/lailaps-app/macos/dmg.sh
 
 setup: build
 	./target/release/lailaps setup

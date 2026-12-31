@@ -18,6 +18,9 @@
     "active": true,
     "targets": ["nsis"],
     "icon": ["icons/icon.png", "icons/icon.ico"],
+    "macOS": {
+      "minimumSystemVersion": "13.4"
+    },
     "windows": {
       "nsis": {
         "installMode": "currentUser"

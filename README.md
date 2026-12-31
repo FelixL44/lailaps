@@ -12,7 +12,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2F6FD6" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/100%20%25-local-2F6FD6" alt="100 % local">
   <img src="https://img.shields.io/badge/built%20with-Rust-2F6FD6" alt="Built with Rust">
-  <img src="https://img.shields.io/badge/macOS%2013%2B%20%C2%B7%20Windows%20in%20testing-1e1e1e" alt="macOS 13 or later, Windows in testing">
+  <img src="https://img.shields.io/badge/macOS%2013.4%2B%20%C2%B7%20Windows%20in%20testing-1e1e1e" alt="macOS 13.4 or later, Windows in testing">
 </p>
 
 <p align="center">
@@ -30,6 +30,11 @@ no generated answer.
 You remember "the enrolment certificate from the university in Mexico". The file is called `constancia_udg_2024.pdf` and
 is written in Spanish. You remember "the dog in the snow, 2019". The photo is called `IMG_4021.HEIC`. Lailaps is built for
 exactly this gap. It is named after the hound in Greek myth that always caught what it hunted.
+
+<p align="center">
+  <img src="docs/demo.gif" width="800" alt="Two searches in Lailaps. “Studienbescheinigung mexiko” puts the Spanish certificate constancia_udg_2024.pdf first, “Strandfoto mexiko” puts a beach picture from Cancún first.">
+  <br><sub>A German search finds a Spanish certificate, then a beach picture by content and place. All files are synthetic.</sub>
+</p>
 
 ## What you can type
 
@@ -76,18 +81,23 @@ example, made searches slower and results no better.
 
 ## Install
 
-<!-- LAUNCH: replace this section with the signed download from felixlick.me / Releases. -->
+**[Download for Mac](https://github.com/FelixL44/lailaps/releases/latest)** (21 MB, Apple silicon, macOS 13.4 or later, signed and notarized)
 
-There is no public download yet. To build the Mac app (Apple silicon, macOS 13 or later) you need Rust, the Xcode Command Line Tools and `cmake`:
+1. Open the disk image, drag Lailaps to Applications and open it.
+2. Lailaps asks before it downloads its models (1.1 GB, once), then lets you choose the folders to search.
+
+Then press <kbd>⌥</kbd> <kbd>Space</kbd>. Everything else is in the menu bar, under the dog.
+
+A Windows version exists and is being tested.
+
+### Build it yourself
+
+You need Rust, the Xcode Command Line Tools and `cmake`:
 
 ```bash
 make setup   # builds the program and downloads the models, once
 make app     # installs "Lailaps.app" into /Applications
 ```
-
-Then press <kbd>⌥</kbd> <kbd>Space</kbd>. Everything else is in the menu bar, under the dog.
-
-A Windows version exists and is being tested.
 
 ## Privacy
 
@@ -110,7 +120,7 @@ your words ─► all three at once ─► each score becomes a probability ─�
                                    + date, place and file type you mentioned
 ```
 
-Merging the three lists is the hard part, because their scores cannot be compared. Turning each score into a probability first put the right file first in 7 more of the 30 searches than merging by rank (21 instead of 14).
+Merging the three lists is the hard part, because their scores cannot be compared. Turning each score into a probability first put the right file first in 8 more of the 30 searches than merging by rank (21 instead of 13).
 
 The core is written in Rust and runs on [llama.cpp](https://github.com/ggml-org/llama.cpp), [ONNX Runtime](https://onnxruntime.ai) and [Tantivy](https://github.com/quickwit-oss/tantivy). The window is a small [Tauri](https://tauri.app) app.
 

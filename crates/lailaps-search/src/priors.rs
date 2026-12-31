@@ -35,13 +35,14 @@ impl TimeHint {
 }
 
 const PHOTO_CUES: &[&str] = &[
-    "foto", "fotos", "photo", "photos", "bild", "bilder", "picture", "pic", "imagen", "imagenes",
-    "selfie", "strandfoto", "urlaubsfoto", "screenshot", "screenshots",
+    "foto", "fotos", "photo", "photos", "bild", "bilder", "picture", "pictures", "pic", "imagen",
+    "imagenes", "selfie", "strandfoto", "urlaubsfoto", "screenshot", "screenshots",
 ];
 const DOC_CUES: &[&str] = &[
     "pdf", "scan", "gescannt", "gescannte", "gescannter", "eingescannt", "eingescannter", "dokument",
     "rechnung", "vertrag", "bescheid", "bescheinigung", "beleg", "tabelle", "folie", "praesentation",
-    "invoice", "contract", "document", "spreadsheet", "slides", "factura", "contrato", "documento",
+    "invoice", "contract", "receipt", "certificate", "document", "spreadsheet", "slides", "factura",
+    "contrato", "documento",
 ];
 
 const DOC_SUFFIXES: &[&str] = &["vertrag", "rechnung", "bescheid", "bescheinigung", "dokument"];
@@ -250,6 +251,9 @@ mod tests {
         assert_eq!(parse_time("last winter photos", (2026, 12)).year, Some(2025));
 
         assert_eq!(parse_modality("Screenshot vom Fahrplan"), QueryModality::Photo);
+        assert_eq!(parse_modality("pictures of the dog in the snow"), QueryModality::Photo);
+        assert_eq!(parse_modality("enrolment certificate from Mexico"), QueryModality::Document);
+        assert_eq!(parse_modality("receipt for the bike"), QueryModality::Document);
         assert_eq!(parse_file_type("Excel zur Steuer"), Some(FileType::Spreadsheet));
         assert_eq!(parse_file_type("Präsentation Statistik"), Some(FileType::Slides));
         assert_eq!(parse_file_type("Mietvertrag Lissabon"), None);
