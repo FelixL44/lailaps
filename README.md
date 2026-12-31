@@ -54,22 +54,22 @@ Tested with searches in German, English, Spanish and Portuguese.
 
 ## Results
 
-How often the right file comes first, in 30 searches over 3,000 synthetic files:
+How often the right file comes first, in 90 searches over 3,000 synthetic files:
 
 | System | Right file first | In the top five |
 | :--- | ---: | ---: |
-| Spotlight, with filler words removed | 6 of 30 | 6 of 30 |
-| Full-text search with OCR | 11 of 30 | 12 of 30 |
-| Text, meaning and photos, simply merged by rank | 13 of 30 | 26 of 30 |
-| **Lailaps** | **22 of 30** | **30 of 30** |
+| Spotlight, with filler words removed | 24 of 90 | 27 of 90 |
+| Full-text search with OCR | 37 of 90 | 40 of 90 |
+| Text, meaning and photos, simply merged by rank | 48 of 90 | 76 of 90 |
+| **Lailaps** | **74 of 90** | **88 of 90** |
 
-Real files are harder: in my own documents and photos, the right file was first for 42 of 100 searches and in the top five for 71 (Spotlight: 21 and 30).
+Real files are harder: in my own documents and photos, the right file was first for 42 of 109 searches and in the top five for 77 (Spotlight: 18 and 27).
 
-95 % of searches took less than 40 ms (on battery up to 92 ms), with a memory footprint of about 1.2 GB (MacBook Pro M5, 16 GB, 7,885 real files).
+95 % of searches took less than 40 ms on 7,885 real files (MacBook Pro M5, 16 GB; on battery up to 92 ms). The memory footprint was mostly about 1.2 GB, but reached 1.8 GB in one test run.
 
 > [!NOTE]
-> These are development numbers: the same searches were used to tune the system. The final numbers will come from a
-> separate set of searches that has not been touched yet.
+> These are the final numbers, from searches that were kept apart during development and used once.
+> I wrote 15 of the 109 searches on real files with the file in view, which makes them easier. Without those it is 33 of 94.
 
 The [technical writeup](docs/writeup.md) covers the method, the ablation study and what did **not** help. A reranker, for
 example, made searches slower and results no better.
@@ -115,7 +115,7 @@ your words ─► all three at once ─► each score becomes a probability ─�
                                    + date, place and file type you mentioned
 ```
 
-Merging the three lists is the hard part, because their scores cannot be compared. Turning each score into a probability first put the right file first in 8 more of the 30 searches than merging by rank (21 instead of 13).
+Merging the three lists is the hard part, because their scores cannot be compared. Turning each score into a probability first put the right file first in 68 of 90 searches instead of 48 when merging by rank.
 
 The core is written in Rust and runs on [llama.cpp](https://github.com/ggml-org/llama.cpp), [ONNX Runtime](https://onnxruntime.ai) and [Tantivy](https://github.com/quickwit-oss/tantivy). The window is a small [Tauri](https://tauri.app) app.
 

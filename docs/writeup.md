@@ -1,17 +1,17 @@
 # Known-item search over one person's files, on one laptop
 
-> **Draft. Every number below comes from a `dev` split**, the public one (30 queries on a synthetic corpus; calibration was fitted on the same 30 queries) or the personal one (100 queries on the author's files). The frozen `test` split has not been evaluated. Section 9 is where its numbers go. Section 11 maps every number to a report file.
+> **Two kinds of numbers.** Sections 4 to 7 report the `dev` splits, the public one (30 queries on a synthetic corpus; calibration was fitted on the same 30 queries) and the personal one (100 queries on the author's files). They were used to build the system. **Section 9 holds the final numbers:** the frozen `test` splits, evaluated once on 31 December 2026, after which the system was not changed. Section 11 maps the numbers to report files.
 >
-> **The tables in Section 4 are from 30 December 2026**, one run per collection. The personal run came before the rule for numbers and codes (5.5), which changes no `dev` ranking.
+> The tables in Section 4 are from 30 December 2026, one run per collection. The personal run came before the rule for numbers and codes (5.5), which changes no `dev` ranking.
 
 ## Summary
 
 - **Task.** Find the one file or photo a person has in mind, in German, English, Spanish or Portuguese, on a 16 GB laptop, with no network access. The output is a ranked list, not an answer.
 - **System.** Three retrieval channels (BM25F over text and OCR, a 0.6B text embedding model, SigLIP 2 for photos). Each score is turned into a probability, and the probabilities are combined.
-- **Result on `dev`.** Recall@1 is 0.733 (22 of 30, 95 % bootstrap interval 0.57 to 0.87), against 0.367 for full-text search with OCR and 0.200 for a stopword-cleaned Spotlight query.
-- **What carried it.** Removing the text embeddings costs 11 net queries at rank 1, removing the score calibration costs 9. No other single component changes Recall@1 by more than 2 queries, which 30 queries cannot tell from noise.
-- **What did not help.** A 0.6B cross-encoder reranker gains at most one net query of 30 on the public set and three of 100 on real files, both within noise, for more than 8 times the p95. It is switched off in the product. The time prior changed no hit at rank 1.
-- **Real files are harder.** On 100 `dev` queries over 7,885 of the author's own files, the same system puts 42 targets first and 71 in the top five. Full-text search with OCR reaches 24 and 45, cleaned Spotlight 21 and 30 (4.5).
+- **Result on `test`, synthetic files.** Recall@1 is 0.822 (74 of 90, 95 % bootstrap interval 0.74 to 0.90), against 0.411 for full-text search with OCR and 0.267 for a stopword-cleaned Spotlight query. 88 of 90 targets are in the top five.
+- **Result on `test`, real files.** Real files are harder. Over 7,885 of the author's own files the same system puts 42 of 109 targets first (0.385, interval 0.29 to 0.48) and 77 in the top five. Full-text search with OCR reaches 21 and 42, cleaned Spotlight 18 and 27. Without the 15 queries that were written with the file in view it is 33 of 94, which is the fairer number.
+- **What carried it.** On synthetic files the text embeddings (31 net queries at rank 1) and the score calibration (21). On real files the photo channel (20). There, calibration clearly helps the top five (57 to 77), but its gain at rank 1 is not proven (p = 0.09), and the text embeddings show no clear gain.
+- **What did not help.** A 0.6B cross-encoder reranker changes the hits at rank 1 by at most two net queries in either direction, for 7 to 34 times the p95. It is switched off in the product. The time prior changed at most one hit at rank 1. A 4B embedding model puts exactly as many real files first as the 0.6B one.
 
 ## 1. Problem
 
@@ -342,23 +342,158 @@ The first and third concern codes, which these queries do not contain. The first
 
 ## 8. Threats to validity
 
-- **30 queries.** One query is 0.033. The interval around the main result is 0.30 wide. Most neighbouring rungs of the ladder cannot be separated.
-- **`dev` was used for decisions.** Calibration was fitted on the same 30 queries that are reported here, and many choices were made by looking at them. The numbers are optimistic by an unknown amount.
-- **The personal set is one person's files.** 100 `dev` queries, one query is 0.01. The changes in 5.5 were chosen by looking at the first 37, so their gain there is optimistic. The other 63 point the same way, but only the personal `test` split can confirm it.
+- **Few queries.** On public `dev` one query is 0.033 and the interval around the main result is 0.30 wide. `test` has 90 and 109 queries, with intervals of 0.16 and 0.19. Most neighbouring rungs of the ladder cannot be separated on either.
+- **`dev` was used for decisions.** Calibration was fitted on the same 30 queries that are reported in Section 4, and many choices were made by looking at them. Only Section 9 is free of this.
+- **The personal set is one person's files.** 100 `dev` queries, one query is 0.01. The changes in 5.5 were chosen by looking at the first 37, so their gain there is optimistic. The other 63 point the same way. The personal `test` split does not settle it (9.3).
 - **Synthetic data.** The photos are drawings and the scans are clean. The same author wrote the documents and the queries, with rules against shared words but no independent check.
 - **Scale.** One load test with 50,000 synthetic files (36,000 with text, 14,000 photos), same 30 `dev` queries: p50 37 ms, p95 42 ms, Recall@1 0.733, Recall@5 0.967, 47 minutes to build, 113 MB index. A fresh process that opens an index of this size uses 1,290 MiB after 30 searches, just under the budget (measured with placeholder vectors of the same size). The vocabulary is synthetic, so real text will make the keyword index larger.
-- **Latency.** It depends on the state of the machine. For `S5` the p95 is 38 ms in the run of Section 4 and 37 ms on real files. Earlier reports from other days and code states gave 50 to 81 ms, and on battery it was 77 and 92 ms. Small differences between stages mean nothing. The official run has to happen on an idle machine on mains power.
+- **Latency.** It depends on the state of the machine. For `S5` the p95 is 38 ms in the run of Section 4 and 37 ms on real files. Earlier reports from other days and code states gave 50 to 81 ms, and on battery it was 77 and 92 ms. Small differences between stages mean nothing. The official run gave 41 ms on the public and 37 ms on the personal files, on mains power.
+- **Memory.** The footprint is not stable between runs. For the same system on the same real files, two parts of the official run measured 1,155 and 1,765 MiB, and earlier `dev` runs 888 and 1,191 MiB. The evaluation builds the index in the process that is measured, and macOS takes back freed memory late, which may explain the spread. One of these values is over the budget of 1.3 GB.
 - **Spotlight.** `B0` and `B1` depend on the system's own index. In a fresh clone, `B0` first scored 0.000 because Spotlight had not finished; the runner now waits for it.
 
 ## 9. Test results
 
-> **To be filled by the one official run** (`make eval-final`, see [PROTOCOL.md](../eval/PROTOCOL.md)). Nothing in this section may be used to change the system afterwards.
+One official run (`make eval-final`, see [PROTOCOL.md](../eval/PROTOCOL.md)) on 31 December 2026, on commit `6779f5c`. It covers both collections and all stages. Nothing in this section was used to change the system. `+/−` and `p` compare with `S5`, as in Section 4.
 
-- [ ] Public, `test`, 90 queries: ladder, slices, leave-one-out from `eval/public/reports/test_ablation_table.md` and `test_loo_table.md`
-- [ ] Personal, `test`, 109 queries: the same tables, aggregated only
-- [ ] Personal results with and without the queries written with the file in view (Section 2)
-- [ ] Pareto plot: `python eval/pareto_plot.py eval/public/reports --split test --out-svg docs/pareto_test.svg`
-- [ ] Which `dev` findings hold: dense and calibration in leave-one-out, no gain from the reranker, no gain from the time prior, no gain from the 4B model on real files, a gain from coverage on real files
+### 9.1 Public, 90 queries
+
+| Stage | System | R@1 [95 % CI] | R@5 | MRR@10 | +/− | p | p95 (ms) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `b0` | Spotlight, raw query | 0.156 [0.09, 0.23] | 0.156 | 0.156 | 0/60 | < 0.001 | 172.2 |
+| `b1` | Spotlight, cleaned query | 0.267 [0.18, 0.36] | 0.300 | 0.281 | 0/50 | < 0.001 | 696.5 |
+| `b2` | BM25 on names, folders, EXIF | 0.144 [0.08, 0.22] | 0.144 | 0.144 | 0/61 | < 0.001 | 0.1 |
+| `b3` | BM25F on full text and OCR | 0.411 [0.31, 0.51] | 0.444 | 0.430 | 1/38 | < 0.001 | 5.3 |
+| `s1` | dense only: bge-m3 | 0.656 [0.56, 0.76] | 0.700 | 0.676 | 1/16 | < 0.001 | 13.0 |
+| `s2-1024` | dense only: Qwen3 0.6B, 1024 d | 0.667 [0.57, 0.77] | 0.711 | 0.688 | 1/15 | < 0.001 | 21.4 |
+| `s2-512` | same, 512 d | 0.667 [0.57, 0.77] | 0.711 | 0.688 | 2/16 | 0.001 | 21.0 |
+| `s3-doc-vector` | + content header, one vector per file | 0.689 [0.59, 0.78] | 0.744 | 0.714 | 0/12 | < 0.001 | 21.3 |
+| `s3-split-context` | + content header, chunks | 0.689 [0.59, 0.78] | 0.744 | 0.714 | 0/12 | < 0.001 | 21.3 |
+| `s4-rrf` | BM25F + dense + photos, rank fusion | 0.533 [0.42, 0.63] | 0.844 | 0.657 | 1/27 | < 0.001 | 33.0 |
+| `s4-calibrated` | same, calibrated fusion | 0.756 [0.67, 0.84] | 0.944 | 0.832 | 0/6 | 0.031 | 33.2 |
+| `s5-mtime` | + time prior on modification date | 0.756 [0.67, 0.84] | 0.944 | 0.832 | 0/6 | 0.031 | 33.4 |
+| **`s5-priors`** | **complete system** | 0.822 [0.74, 0.90] | 0.978 | 0.876 | — | — | 41.0 |
+| `s6-rerank-k5` | + reranker on top 5 | 0.822 [0.74, 0.90] | 0.978 | 0.876 | 3/3 | 1.000 | 328.7 |
+| `s6-rerank-k10` | + reranker on top 10 | 0.811 [0.72, 0.89] | 0.967 | 0.869 | 2/3 | 1.000 | 629.2 |
+| `s6-rerank-k20` | + reranker on top 20 | 0.800 [0.71, 0.88] | 0.956 | 0.860 | 2/4 | 0.688 | 1,216.3 |
+| `s6-routed-k5` | + reranker on top 5, only if unsure | 0.822 [0.74, 0.90] | 0.978 | 0.876 | 3/3 | 1.000 | 319.7 |
+| `s6-routed-k10` | + reranker on top 10, only if unsure | 0.811 [0.72, 0.89] | 0.967 | 0.869 | 2/3 | 1.000 | 592.3 |
+| `s7-dense-4b` | dense only: Qwen3 4B | 0.711 [0.61, 0.80] | 0.733 | 0.724 | 4/14 | 0.031 | 94.0 |
+| `s7-hybrid-4b` | `S5` with the 4B model | 0.856 [0.78, 0.92] | 0.978 | 0.898 | 4/1 | 0.375 | 110.5 |
+
+Recall@1 by slice:
+
+| Stage | `cross_lingual` (15) | `opaque_name` (51) | `scans_and_doc_photos` (15) | `photos_visual` (22) | `temporal_and_geo` (15) | `exact_nav` (15) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `b1` | 0.07 | 0.14 | 0.00 | 0.00 | 0.13 | 0.93 |
+| `b3` | 0.00 | 0.37 | 0.53 | 0.14 | 0.47 | 0.93 |
+| `s4-rrf` | 0.13 | 0.51 | 0.87 | 0.23 | 0.60 | 0.93 |
+| `s4-calibrated` | 0.87 | 0.61 | 0.87 | 0.27 | 0.73 | 1.00 |
+| `s5-priors` | 0.87 | 0.73 | 0.87 | 0.50 | 1.00 | 1.00 |
+| `s7-hybrid-4b` | 1.00 | 0.76 | 1.00 | 0.50 | 1.00 | 0.93 |
+
+Leave-one-out on `S5`:
+
+| Without | First (of 90) | +/− | p | Top five (of 90) | +/− | p |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| *nothing (`S5`)* | 74 | — | — | 88 | — | — |
+| BM25F | 72 | 0/2 | 0.500 | 87 | 0/1 | 1.000 |
+| Dense text | 43 | 1/32 | < 0.001 | 56 | 0/32 | < 0.001 |
+| Photo channel | 68 | 0/6 | 0.031 | 72 | 1/17 | < 0.001 |
+| Calibration (rank fusion instead) | 53 | 0/21 | < 0.001 | 70 | 1/19 | < 0.001 |
+| Coverage (5.5) | 71 | 0/3 | 0.250 | 86 | 0/2 | 0.500 |
+| Versions | 74 | 0/0 | 1.000 | 88 | 0/0 | 1.000 |
+| Query-type gate | 74 | 0/0 | 1.000 | 88 | 0/0 | 1.000 |
+| Time prior | 74 | 0/0 | 1.000 | 88 | 0/0 | 1.000 |
+| Place prior | 74 | 0/0 | 1.000 | 88 | 0/0 | 1.000 |
+| File type prior | 74 | 0/0 | 1.000 | 88 | 0/0 | 1.000 |
+
+![Recall@1 against p95 latency and memory, public test split](pareto_test.svg)
+
+### 9.2 Real files, 109 queries
+
+| Stage | System | R@1 [95 % CI] | R@5 | MRR@10 | +/− | p | p95 (ms) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `b0` | Spotlight, raw query | 0.083 [0.04, 0.14] | 0.128 | 0.108 | 2/35 | < 0.001 | 88.9 |
+| `b1` | Spotlight, cleaned query | 0.165 [0.10, 0.24] | 0.248 | 0.200 | 8/32 | < 0.001 | 849.1 |
+| `b2` | BM25 on names, folders, EXIF | 0.119 [0.06, 0.18] | 0.266 | 0.172 | 6/35 | < 0.001 | 0.1 |
+| `b3` | BM25F on full text and OCR | 0.193 [0.12, 0.27] | 0.385 | 0.270 | 5/26 | < 0.001 | 3.3 |
+| `s1` | dense only: bge-m3 | 0.138 [0.07, 0.20] | 0.358 | 0.223 | 5/32 | < 0.001 | 7.6 |
+| `s2-1024` | dense only: Qwen3 0.6B, 1024 d | 0.147 [0.08, 0.22] | 0.376 | 0.237 | 3/29 | < 0.001 | 21.2 |
+| `s2-512` | same, 512 d | 0.156 [0.09, 0.23] | 0.367 | 0.244 | 4/29 | < 0.001 | 21.0 |
+| `s3-doc-vector` | + content header, one vector per file | 0.193 [0.12, 0.27] | 0.394 | 0.281 | 6/27 | < 0.001 | 21.2 |
+| `s3-split-context` | + content header, chunks | 0.165 [0.10, 0.24] | 0.394 | 0.253 | 4/28 | < 0.001 | 21.3 |
+| `s4-rrf` | BM25F + dense + photos, rank fusion | 0.202 [0.13, 0.28] | 0.413 | 0.293 | 6/26 | < 0.001 | 31.3 |
+| `s4-calibrated` | same, calibrated fusion | 0.294 [0.21, 0.38] | 0.670 | 0.440 | 1/11 | 0.006 | 32.7 |
+| `s5-mtime` | + time prior on modification date | 0.294 [0.21, 0.38] | 0.633 | 0.426 | 1/11 | 0.006 | 32.1 |
+| **`s5-priors`** | **complete system** | 0.385 [0.29, 0.48] | 0.706 | 0.508 | — | — | 36.7 |
+| `s6-rerank-k5` | + reranker on top 5 | 0.385 [0.29, 0.48] | 0.706 | 0.522 | 7/7 | 1.000 | 342.8 |
+| `s6-rerank-k10` | + reranker on top 10 | 0.394 [0.30, 0.49] | 0.706 | 0.525 | 8/7 | 1.000 | 642.1 |
+| `s6-rerank-k20` | + reranker on top 20 | 0.404 [0.31, 0.50] | 0.697 | 0.529 | 10/8 | 0.815 | 1,257.6 |
+| `s6-routed-k5` | + reranker on top 5, only if unsure | 0.394 [0.30, 0.49] | 0.706 | 0.513 | 2/1 | 1.000 | 259.3 |
+| `s6-routed-k10` | + reranker on top 10, only if unsure | 0.404 [0.31, 0.50] | 0.743 | 0.529 | 3/1 | 0.625 | 520.2 |
+| `s7-dense-4b` | dense only: Qwen3 4B | 0.183 [0.11, 0.26] | 0.385 | 0.261 | 4/26 | < 0.001 | 94.2 |
+| `s7-hybrid-4b` | `S5` with the 4B model | 0.385 [0.29, 0.48] | 0.706 | 0.507 | 3/3 | 1.000 | 104.0 |
+
+Recall@1 by slice:
+
+| Stage | `cross_lingual` (15) | `opaque_name` (21) | `scans_and_doc_photos` (26) | `photos_visual` (27) | `temporal_and_geo` (10) | `exact_nav` (12) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `b1` | 0.20 | 0.24 | 0.12 | 0.04 | 0.00 | 0.58 |
+| `b3` | 0.33 | 0.29 | 0.19 | 0.04 | 0.10 | 0.25 |
+| `s4-rrf` | 0.13 | 0.29 | 0.35 | 0.04 | 0.00 | 0.33 |
+| `s4-calibrated` | 0.27 | 0.33 | 0.27 | 0.41 | 0.00 | 0.25 |
+| `s5-priors` | 0.20 | 0.43 | 0.31 | 0.41 | 0.60 | 0.42 |
+| `s7-hybrid-4b` | 0.20 | 0.38 | 0.35 | 0.37 | 0.60 | 0.50 |
+
+Leave-one-out on `S5`:
+
+| Without | First (of 109) | +/− | p | Top five (of 109) | +/− | p |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| *nothing (`S5`)* | 42 | — | — | 77 | — | — |
+| BM25F | 40 | 3/5 | 0.727 | 67 | 1/11 | 0.006 |
+| Dense text | 40 | 4/6 | 0.754 | 72 | 7/12 | 0.359 |
+| Photo channel | 22 | 2/22 | < 0.001 | 51 | 1/27 | < 0.001 |
+| Calibration (rank fusion instead) | 32 | 9/19 | 0.087 | 57 | 4/24 | < 0.001 |
+| Coverage (5.5) | 33 | 1/10 | 0.012 | 73 | 1/5 | 0.219 |
+| Versions | 42 | 0/0 | 1.000 | 78 | 1/0 | 1.000 |
+| Query-type gate | 39 | 0/3 | 0.250 | 75 | 0/2 | 0.500 |
+| Time prior | 41 | 0/1 | 1.000 | 77 | 0/0 | 1.000 |
+| Place prior | 41 | 1/2 | 1.000 | 76 | 0/1 | 1.000 |
+| File type prior | 40 | 0/2 | 0.500 | 75 | 0/2 | 0.500 |
+
+**Without the queries written with the file in view.** 15 of the 109 queries break the collection rule (Section 2): 9 of the 10 time and place queries and 6 of the 12 exact-name queries. On the other 94:
+
+| Stage | First | Top five |
+| :--- | ---: | ---: |
+| `b1` Spotlight, cleaned query | 13 | 21 |
+| `b3` BM25F on full text and OCR | 19 | 35 |
+| `s4-rrf` | 19 | 39 |
+| `s4-calibrated` | 30 | 62 |
+| **`s5-priors`** | **33** | **63** |
+| `s7-hybrid-4b` | 32 | 63 |
+
+`S5` then has a Recall@1 of 0.35 [0.26, 0.45]. It still beats Spotlight (26 won, 6 lost, p < 0.001) and full-text search (19 won, 5 lost, p = 0.007).
+
+### 9.3 Which `dev` findings hold
+
+| Finding on `dev` | Public `test` | Real files, `test` |
+| :--- | :--- | :--- |
+| `S5` beats Spotlight and full-text search | **holds** (p < 0.001) | **holds** (p < 0.001) |
+| Dense text carries the system | **holds** (−31 net at rank 1) | **not shown** (−2, p = 0.75), as on `dev` |
+| Calibration carries the system | **holds** (−21) | **top five only** (77 to 57, p < 0.001); at rank 1 −10, p = 0.09 |
+| Photos matter more on real files | −6 (p = 0.03) | **holds** (−20, p < 0.001) |
+| Rank fusion is worse than full-text search on real files | — | **does not hold** (22 against 21) |
+| The reranker brings no gain | **holds** (0 to −2) | **holds** (0 to +2, p ≥ 0.6) |
+| The time prior brings no gain | **holds** (0) | **holds** (1 query) |
+| The 4B model brings no gain on real files | +3, p = 0.38 | **holds** (42 against 42) |
+| Coverage helps on real files | −3 without it, p = 0.25 | **open** (−9 without it, p = 0.01; see below) |
+| A prior on the modification date hurts | **does not show** (no query changed) | not at rank 1; top five 73 to 69, p = 0.13 |
+
+- **Calibrated against rank fusion.** With the same three channels, calibration puts 68 instead of 48 public targets first (22 won, 2 lost, p < 0.001). On real files it is 32 instead of 22 (16 won, 6 lost, p = 0.053), and 73 instead of 45 in the top five (35 won, 7 lost, p < 0.001). The step at rank 1 on real files is smaller than on `dev`, where it was 16 to 38.
+- **The coverage result rests on queries that break the rule.** 7 of the 9 net queries it wins were written with the file in view. On the other 94 it wins 3 and loses 1 (p = 0.63). The same is true for the step from `s4-calibrated` to `S5`: 32 to 42 on all queries, 30 to 33 without them.
+- **The reranker came closest in one variant.** On the top 10, only if unsure, it puts 81 instead of 77 real targets in the top five (4 won, 0 lost, p = 0.13) at a p95 of 520 ms. That is not proven and over the latency budget.
+- **After a Bonferroni correction** for ten components (threshold 0.005), dense text and calibration remain significant at rank 1 on the public set, and photos on real files.
+- **`dev` was not much too optimistic.** Real files: 42 of 100 on `dev`, 42 of 109 on `test`. The public set even rose from 0.733 to 0.822, within the wide `dev` interval.
 
 ## 10. Reproduce
 
@@ -376,6 +511,7 @@ All paths are relative to `eval/public/reports/`.
 | :--- | :--- |
 | Quality, p95 and footprint in 4.1, 4.2, 4.4, 5.1, 5.2, 7 | `dev_ablation_table.md` and `dev_<stage>.json` |
 | Leave-one-out, 4.3 | `dev_loo_table.md` |
+| Everything public in 9 | `test_ablation_table.md`, `test_loo_table.md` and `test_<stage>.json` |
 | The run of 23 December in 5.3, 6, 7; the shipped calibration, 5.1 | `rehearsal-dev/` |
 | Exact against approximate photo search, 5.3 | `screenshots_hnsw_vs_exact.json` (test `hnsw_vs_exact_photo_search`) |
 | Photo gallery before and after, 5.3 | `screenshots_before-fel237.json`, `screenshots_s6-routed-k5.json`; `S5` alone: `screenshots_s5-priors.json` |
@@ -384,6 +520,6 @@ All paths are relative to `eval/public/reports/`.
 | Earlier p95 values of `S5`, 8 | `git log -p -- eval/public/reports/dev_s5-priors.json` |
 | Model sizes | `crates/lailaps-core/src/artifacts.rs` |
 
-The personal numbers in 4.4, 4.5, 5.1, 5.5, 7 and 8 come from reports that stay on the author's device, because they belong to private files. The public and screenshot numbers in 5.5 and in the table of dropped ideas in 7 were measured in the same sessions and are not in the repository yet.
+The personal numbers in 4.4, 4.5, 5.1, 5.5, 7, 8 and 9 come from reports that stay on the author's device, because they belong to private files. The public and screenshot numbers in 5.5 and in the table of dropped ideas in 7 were measured in the same sessions and are not in the repository yet.
 
 Without a report file: the failed BM25 change in 5.4 (never committed), in 5.3 the times for an exact scan and the side test with text vectors, the load test with 50,000 files in 8, the observations on the author's own photo library in 5.4, and the inspection in Section 6.
