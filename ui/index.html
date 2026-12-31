@@ -14,12 +14,13 @@
     <div class="bar">
       <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" stroke="currentColor" stroke-width="2"/><path d="M15.5 15.5L20 20" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
       <div class="field" id="field">
-        <input id="q" type="text" autocomplete="off" spellcheck="false" placeholder="Suchen … (/ für Ordner)" aria-label="Suchbegriff" role="combobox" aria-autocomplete="list" aria-controls="body" aria-expanded="false">
+        <input id="q" type="text" autocomplete="off" spellcheck="false" placeholder="Suchen … (/ für Ordner)" aria-label="Suchbegriff" role="combobox" aria-autocomplete="list" aria-controls="hits" aria-expanded="false">
       </div>
       <button class="folders" id="folders" aria-label="In einem Ordner suchen" title="In einem Ordner suchen (Taste /)"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 6.5a1.5 1.5 0 0 1 1.5-1.5h4l2 2.2h8a1.5 1.5 0 0 1 1.5 1.5v8.8a1.5 1.5 0 0 1-1.5 1.5H5a1.5 1.5 0 0 1-1.5-1.5z"/></svg></button>
     </div>
     <div class="status" id="status" role="status" hidden></div>
     <div class="body" id="body" hidden></div>
+    <div class="sr" id="say" role="status"></div>
   </div>
   <button class="reopen" id="reopen" hidden>Suche geschlossen. Hier klicken (in der App: globaler Tastenkürzel).</button>
 
@@ -33,7 +34,7 @@
       <button class="ex">Rechnung Zahnarzt</button>
       <button class="ex">/Steuer 2024</button>
     </div>
-    <div class="muted"><code>/</code> Ordner, <kbd>Tab</kbd> übernimmt, <kbd>⌫</kbd> im leeren Feld entfernt ihn. <kbd>↑</kbd><kbd>↓</kbd> wählen, <kbd>↵</kbd> öffnen, <kbd>⌘1</kbd>–<kbd>⌘9</kbd> direkt öffnen (im Browser ggf. <kbd>Ctrl</kbd>), <kbd>⌘↵</kbd> im Ordner zeigen, <kbd>⌥P</kbd> anheften, <kbd>Leertaste</kbd> Vorschau (nach Auswahl), <kbd>⌘C</kbd> Pfad kopieren, <kbd>Esc</kbd> leert bzw. schließt.</div>
+    <div class="muted"><code>/</code> Ordner, <kbd>Tab</kbd> übernimmt, <kbd>⌫</kbd> im leeren Feld entfernt ihn. <kbd>↑</kbd><kbd>↓</kbd> wählen, <kbd>↵</kbd> öffnen, <kbd>⌘1</kbd>–<kbd>⌘9</kbd> direkt öffnen (im Browser ggf. <kbd>Ctrl</kbd>), <kbd>⌘↵</kbd> im Ordner zeigen, <kbd>⌥P</kbd> anheften, <kbd>⌘Y</kbd> Vorschau, <kbd>⌘C</kbd> Pfad kopieren, <kbd>Esc</kbd> leert bzw. schließt.</div>
   </div>
 </div>
 <script src="mock.js"></script>

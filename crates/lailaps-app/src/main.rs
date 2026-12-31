@@ -123,6 +123,8 @@ struct Status {
     notice: String,
     /// Label of the hotkey that works right now; `status` fills it in.
     hotkey: Option<&'static str>,
+    /// The folders that are searched, shown when nothing was found. Only `ready` fills them in.
+    folders: Vec<String>,
 }
 
 /// What the buttons in the window can start.
@@ -131,6 +133,7 @@ struct Status {
 enum Flow {
     Download,
     Folders,
+    AddFolders,
     Reindex,
     Restart,
 }
@@ -140,6 +143,7 @@ fn run_flow(app: AppHandle, flow: Flow) {
     let run = match flow {
         Flow::Download => download_flow,
         Flow::Folders => pick_and_reindex_flow,
+        Flow::AddFolders => add_folders_flow,
         Flow::Reindex => reindex_flow,
         Flow::Restart => restart_flow,
     };
@@ -630,7 +634,9 @@ fn status(app: &AppHandle, new: Status) {
 }
 
 fn ready(app: &AppHandle, notice: String) {
-    status(app, Status { state: Phase::Ready, notice, ..Status::default() });
+    let folders = load_folders(&app.state::<AppState>().paths);
+    let folders = folders.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+    status(app, Status { state: Phase::Ready, notice, folders, ..Status::default() });
 }
 
 fn failed(app: &AppHandle, title: &str, text: &str, log: String, actions: Vec<(Flow, &'static str)>) {
@@ -754,6 +760,14 @@ fn load_folders(paths: &RuntimePaths) -> Vec<PathBuf> {
 fn save_folders(paths: &RuntimePaths, key: &IndexKey, folders: &[PathBuf]) -> anyhow::Result<()> {
     paths.ensure_private_index_dir()?;
     key.write_file(&folders_file(paths), &serde_json::to_vec(folders)?)
+}
+
+/// Both lists as one, without a folder that already lies inside another one.
+fn merge_folders(mut all: Vec<PathBuf>, picked: Vec<PathBuf>) -> Vec<PathBuf> {
+    all.extend(picked);
+    all.sort(); // a folder comes right before everything inside it
+    all.dedup_by(|inner, outer| inner.starts_with(outer));
+    all
 }
 
 fn pick_folders(app: &AppHandle) -> Option<Vec<PathBuf>> {
@@ -881,7 +895,16 @@ fn restart_flow(app: &AppHandle) {
 }
 
 fn pick_and_reindex_flow(app: &AppHandle) {
-    if let Some(folders) = pick_folders(app) {
+    pick_and_reindex(app, Vec::new());
+}
+
+fn add_folders_flow(app: &AppHandle) {
+    pick_and_reindex(app, load_folders(&app.state::<AppState>().paths));
+}
+
+fn pick_and_reindex(app: &AppHandle, keep: Vec<PathBuf>) {
+    if let Some(picked) = pick_folders(app) {
+        let folders = merge_folders(keep, picked);
         let saved = index_key().and_then(|k| save_folders(&app.state::<AppState>().paths, &k, &folders));
         if saved.is_err() {
             tell(app, "Lailaps konnte sich die Ordner nicht merken. Beim nächsten Mal musst du sie noch einmal wählen.");
@@ -1166,6 +1189,13 @@ mod tests {
         assert!(!disk.windows(12).any(|w| w == b"Geheimordner"));
         let back: Vec<PathBuf> = serde_json::from_slice(&key.read_file(&folders_file(&paths)).unwrap()).unwrap();
         assert_eq!(back, folders);
+    }
+
+    #[test]
+    fn added_folders_join_the_chosen_ones() {
+        let paths = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let merged = merge_folders(paths(&["/x/Fotos", "/x/Dokumente/Uni"]), paths(&["/x/Dokumente", "/x/Fotos", "/x/Fotos alt"]));
+        assert_eq!(merged, paths(&["/x/Dokumente", "/x/Fotos", "/x/Fotos alt"]));
     }
 
     #[test]

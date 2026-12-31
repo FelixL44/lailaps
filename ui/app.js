@@ -3,11 +3,13 @@
   'use strict';
   const B = window.Backend;
   const MONTHS = ['Jan', 'Feb', 'März', 'Apr', 'Mai', 'Juni', 'Juli', 'Aug', 'Sep', 'Okt', 'Nov', 'Dez'];
-  const TAG_COLOR = { pdf: '#d64541', document: '#2b6cd4', spreadsheet: '#1f8a4c', slides: '#d9682b', other: '#6b6e78' };
+  const TAG_COLOR = { pdf: '#c0342f', document: '#2563c4', spreadsheet: '#1a7a42', slides: '#b04c17', other: '#5f626c' };
   const FOLDER_SVG = '<svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
   const PIN_SVG = '<svg width="11" height="11" viewBox="0 0 24 24" aria-label="angeheftet"><path fill="currentColor" d="M16 3l5 5-3 1-4 4 1 5-2 2-4-4-5 5-1-1 5-5-4-4 2-2 5 1 4-4z"/></svg>';
 
   const PHOTO_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.5"/><path d="M4 18l5.5-5 3.5 3 3-2.5 4.5 4"/></svg>';
+  const X_SVG = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg>';
+  const UNDO_SVG = '<svg width="13" height="13" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 1.5L2 4l2.5 2.5M2 4h4.7a3.2 3.2 0 0 1 0 6.4H4"/></svg>';
   const EXAMPLES = ['Rechnung Zahnarzt', 'Hund im Schnee', 'Fotos letzten Sommer'];
 
   const fold = s => s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/ß/g, 'ss');
@@ -22,16 +24,18 @@
   // The input keeps the focus, so screen readers learn the selection through aria-activedescendant.
   const option = (n, on) => ` id="opt${n}" role="option" aria-selected="${on}"`;
   const ext = f => (f.match(/\.([a-z0-9]+)$/i) || [, '?'])[1].toUpperCase();
-  const isFolderMode = () => q.value.startsWith('/') && !/\s/.test(q.value);
+  const isFolderMode = () => q.value.startsWith('/');
+  const start = () => fold(q.value).slice(0, 2);
 
   const $ = id => document.getElementById(id);
   const q = $('q'), body = $('body'), field = $('field'), panel = $('panel');
   const S = {
-    scopes: [], disabled: new Set(), sel: 0, nav: [], userNav: false, last: null, error: false,
+    scopes: [], disabled: new Set(), disabledFor: '', sel: 0, nav: [], last: null, error: false,
     reqId: 0, answered: 0, next: null, sugg: [], kept: '',
     pins: new Map(), recent: [], homeLoaded: false, looking: null,
     // From the shell: ready | starting | todo | working | failed, with the texts to show.
-    app: { state: B.isMock ? 'ready' : 'starting', hotkey: B.isMock ? (MAC ? '⌥ Leertaste' : 'Alt+Leertaste') : null },
+    app: { state: B.isMock ? 'ready' : 'starting', hotkey: B.isMock ? (MAC ? '⌥ Leertaste' : 'Alt+Leertaste') : null,
+      folders: B.isMock ? ['Bilder', 'Dokumente', 'Downloads', 'Schreibtisch'].map(f => '/Users/familie/' + f) : [] },
   };
   const scopePaths = () => S.scopes.flatMap(sc => sc.paths);
 
@@ -39,9 +43,9 @@
   const canSearch = () => S.app.state !== 'todo' && S.app.state !== 'working';
   function update(keepSel) {
     const id = ++S.reqId; // from here on, answers to older input no longer count
-    S.error = false;
-    if (!keepSel) { S.sel = 0; S.userNav = false; }
-    if (canSearch() && isFolderMode()) return refreshFolders(q.value.slice(1), id);
+    S.error = false; say('');
+    if (!keepSel) S.sel = 0;
+    if (canSearch() && isFolderMode()) return refreshFolders(id);
     const raw = q.value;
     if (!canSearch() || (!raw.trim() && !S.scopes.length)) { S.last = null; render(); return settle(id); }
     const req = { query: raw, requestId: id, scope: scopePaths(), disabledPriors: [...S.disabled] };
@@ -78,40 +82,36 @@
     }, waits[0]);
   }
 
-  function refreshFolders(seg, id) {
-    B.listFolders(seg, 20).then(resp => {
-      if (id !== S.reqId) return;
-      if (resp.type !== 'folders') return fail(id);
-      S.sugg = groupFolders(resp.folders, seg);
-      if (S.sel >= S.sugg.length) S.sel = 0;
-      renderSuggestions(seg); settle(id);
-    }, () => fail(id));
-  }
-
-  // `/Fotos Hund` without Tab: an exact folder name followed by a space becomes the scope (all same-named folders).
-  function autoScope() {
-    const m = q.value.match(/^\/(\S+)\s/);
-    if (!m || !canSearch()) return false;
-    const seg = m[1].replace(/[\\/]$/, ''), parts = fold(seg).split('/'), typed = '/' + m[1];
-    const id = S.reqId;
-    B.listFolders(seg, 50).then(resp => {
-      if (id !== S.reqId) return;
-      const exact = resp.type === 'folders' ? resp.folders.map(f => f.path).filter(p => {
-        const tail = segs(p).map(fold).slice(-parts.length);
-        return tail.length === parts.length && tail.every((x, i) => x === parts[i]);
-      }) : [];
-      if (exact.length) {
-        setScope({ label: segs(exact[0]).slice(-parts.length).join('/'), paths: exact, all: exact.length > 1 });
-        q.value = (q.value.slice(typed.length) + S.kept).trimStart(); S.kept = '';
+  // Folder names can contain spaces, so the whole text counts as a name first. If no folder is called that,
+  // the longest exact name before a space becomes the scope and the rest is the search: `/Urlaub Bariloche Hund`.
+  async function refreshFolders(id) {
+    const text = q.value.slice(1);
+    const ask = async (name, limit) => {
+      const resp = await B.listFolders(name, limit);
+      if (resp.type !== 'folders') throw resp;
+      return resp.folders;
+    };
+    try {
+      const folders = await ask(text, 20);
+      for (let i = text.length; !folders.length && id === S.reqId && (i = text.lastIndexOf(' ', i - 1)) > 0;) {
+        const parts = segs(fold(text.slice(0, i))), tail = p => segs(p).slice(-parts.length);
+        const exact = (await ask(text.slice(0, i), 50)).map(f => f.path).filter(p => tail(fold(p)).join('/') === parts.join('/'));
+        if (id !== S.reqId || !exact.length) continue;
+        setScope({ label: tail(exact[0]).join('/'), paths: exact, all: exact.length > 1 });
+        const rest = text.slice(i).trimStart();
+        q.value = rest + (rest && S.kept ? ' ' : '') + S.kept; S.kept = '';
+        return update();
       }
-      update();
-    }, () => fail(id));
-    return true;
+      if (id !== S.reqId) return;
+      S.sugg = groupFolders(folders, text);
+      if (S.sel >= S.sugg.length) S.sel = 0;
+      renderSuggestions(text); settle(id);
+    } catch { fail(id); }
   }
 
   /* ---------- folder scope ---------- */
   function groupFolders(folders, seg) {
-    const depth = Math.max(1, fold(seg).split('/').filter(Boolean).length);
+    const depth = Math.max(1, segs(seg).length);
     const groups = new Map();
     for (const f of folders) {
       const k = segs(f.path).slice(-depth).join('/');
@@ -146,7 +146,7 @@
     field.querySelectorAll('.scope').forEach(n => n.remove());
     for (const sc of S.scopes) {
       const el = document.createElement('span'); el.className = 'scope'; el.title = sc.paths.map(pretty).join('\n');
-      el.innerHTML = `${FOLDER_SVG.replace(/20/g, '14')}${esc(sc.label)}${sc.hint ? ` <small>${esc(sc.hint)}</small>` : ''}<button aria-label="Ordnerfilter entfernen">×</button>`;
+      el.innerHTML = `${FOLDER_SVG.replace(/20/g, '14')}${esc(sc.label)}${sc.hint ? ` <small>${esc(sc.hint)}</small>` : ''}<button aria-label="Ordnerfilter entfernen">${X_SVG}</button>`;
       el.querySelector('button').onclick = () => { clearScope(); update(); q.focus(); };
       field.insertBefore(el, q);
     }
@@ -166,7 +166,9 @@
   // A neutral picture sign stands in for a photo whose thumbnail is missing or broken.
   const pic = h => thumb(h) ? `<img src="${thumb(h)}" alt="">` : `<div class="nopic">${PHOTO_SVG}</div>`;
   const icon = h => h.modality === 'photo' ? `<div class="pic">${pic(h)}</div>`
-    : `<div class="doc-ico"><b style="background:${TAG_COLOR[h.modality] || TAG_COLOR.other}">${esc(ext(h.abs_path))}</b></div>`;
+    : `<div class="doc-ico" style="background:${TAG_COLOR[h.modality] || TAG_COLOR.other}">${esc(ext(h.abs_path).slice(0, 4))}</div>`;
+  // What was found in a document, as a quote. Without a passage its type, large.
+  const quote = (h, words) => h.snippet ? `<div class="quote">${hl(h.snippet, words)}</div>` : `<div class="quote none">${icon(h)}</div>`;
   const hotkey = n => (S.pins.has(S.nav[n].abs_path) ? PIN_SVG : '') + (n < 9 ? CMD + (n + 1) : '');
 
   function rowHtml(h, n, words) {
@@ -177,18 +179,18 @@
   }
   function peek(h, words) {
     if (!h) return '';
-    const vis = h.modality === 'photo' ? `<div class="big">${pic(h)}</div>`
-      : `<div class="page"><div class="ln" style="width:45%"></div><p>${hl(h.snippet || h.filename, words)}</p><div class="ln"></div><div class="ln" style="width:80%"></div><div class="ln" style="width:65%"></div></div>`;
+    const vis = h.modality === 'photo' ? `<div class="big">${pic(h)}</div>` : quote(h, words);
     return `<button class="shot" aria-label="Große Vorschau von ${esc(h.filename)}">${vis}</button><h3>${esc(h.filename)}</h3><div class="badge">${esc(h.badge)}</div>
       ${h.reasons.length ? `<div class="lbl">Gefunden über</div><div class="why">${h.reasons.map(r => `<span>${esc(r.label)}</span>`).join('')}</div>` : ''}
-      <div class="lbl">Ort</div><div class="path">${esc(pretty(parentOf(h.abs_path)))}/</div><button class="btn" data-act="copy">Pfad kopieren</button>`;
+      <div class="lbl">Ort</div><div class="path">${esc(pretty(parentOf(h.abs_path)))}/</div><button class="btn" data-act="copy">Pfad kopieren</button>${
+      !S.last && !S.pins.has(h.abs_path) ? '<button class="btn" data-act="forget">Aus Verlauf entfernen</button>' : ''}`; // no answer: the list for the empty field
   }
   const revealLabel = h => !MAC ? 'Im Explorer zeigen' : /\.photoslibrary\//.test(h.abs_path) ? 'In Fotos zeigen' : 'Im Finder zeigen';
   function actions() {
     const h = S.nav[S.sel]; if (!h) return '';
     const button = (act, label, key, title = '') => `<button data-act="${act}"${title && ` title="${title}"`}>${label}<kbd aria-hidden="true">${key}</kbd></button>`;
     return `<span class="acts">${button('open', 'Öffnen', '↵', 'Auch per Doppelklick auf den Treffer')}${button('reveal', revealLabel(h), CMD + '↵')}${
-      button('pin', S.pins.has(h.abs_path) ? 'Lösen' : 'Anheften', ALT + 'P')}${button('look', 'Vorschau', '␣')}</span>`;
+      button('pin', S.pins.has(h.abs_path) ? 'Lösen' : 'Anheften', ALT + 'P')}${button('look', 'Vorschau', CMD + 'Y')}</span>`;
   }
 
   function announce() {
@@ -200,16 +202,19 @@
   function renderSuggestions(seg) {
     S.nav = [];
     body.hidden = false;
-    if (!S.sugg.length) { body.innerHTML = `<div class="empty">Kein Ordner heißt „${esc(seg)}“. Tippe weiter oder lösche den Schrägstrich, um normal zu suchen.</div>`; return announce(); }
-    body.innerHTML = `<div class="sec" style="padding:10px 18px 2px">Nur in diesem Ordner suchen</div><div class="sugg" role="listbox" aria-label="Ordner">${S.sugg.map((s, i) => `
+    if (!S.sugg.length) { body.innerHTML = `<div class="empty">Kein Ordner heißt „${esc(seg)}“. Tippe weiter oder lösche den Schrägstrich, um normal zu suchen.</div>`; say(body.textContent); return announce(); }
+    body.innerHTML = `<div class="sec" style="padding:10px 18px 2px">Nur in diesem Ordner suchen</div><div class="sugg" id="hits" role="listbox" aria-label="Ordner">${S.sugg.map((s, i) => `
       <div class="row${i === S.sel ? ' on' : ''}"${option(i, i === S.sel)} data-i="${i}"${s.sub ? ' style="padding-left:34px"' : ''}>
         <div class="ico">${FOLDER_SVG}</div>
         <div style="min-width:0"><div class="name">${s.all ? 'Alle „' + esc(s.label) + '“' : esc(s.label)}</div><div class="sub">${esc(s.hint)}</div></div>
         <div class="count">${s.count} Dateien</div>
       </div>`).join('')}</div>
-      <div class="foot"><span class="keys"><span><kbd>Tab</kbd>übernehmen</span><span><kbd>↑</kbd><kbd>↓</kbd>wählen</span></span><span>Ordner aus dem Index</span></div>`;
-    announce();
+      <div class="foot"><span class="keys"><span><kbd>Tab</kbd>übernehmen</span><span><kbd>↑</kbd><kbd>↓</kbd>wählen</span></span></div>`;
+    announce(); say(S.sugg.length === 1 ? '1 Ordner' : S.sugg.length + ' Ordner zur Auswahl');
   }
+
+  const list = html => `<div class="list" id="hits" role="listbox" aria-label="Treffer" tabindex="-1">${html}</div>`;
+  const group = (title, html) => html && `<div role="group" aria-label="${title}"><div class="sec" aria-hidden="true">${title}</div>${html}</div>`;
 
   // Empty field: pinned files and files opened through the search, so the window helps before typing.
   function homeHtml() {
@@ -218,10 +223,9 @@
     if (!pinned.length && !recent.length) return null;
     S.nav = [...pinned, ...recent];
     if (S.sel >= S.nav.length) S.sel = 0;
-    return `<div class="cols"><div class="list" role="listbox" aria-label="Treffer">`
-      + (pinned.length ? `<div class="sec">Angeheftet</div>` + pinned.map((h, i) => rowHtml(h, i, [])).join('') : '')
-      + (recent.length ? `<div class="sec">Zuletzt geöffnet</div>` + recent.map((h, j) => rowHtml(h, pinned.length + j, [])).join('') : '')
-      + `</div><aside class="peek">${peek(S.nav[S.sel], [])}</aside></div><div class="foot"><span>Tippen zum Suchen</span>${actions()}</div>`;
+    return `<div class="cols">${list(group('Angeheftet', pinned.map((h, i) => rowHtml(h, i, [])).join(''))
+      + group('Zuletzt geöffnet', recent.map((h, j) => rowHtml(h, pinned.length + j, [])).join('')))}<aside class="peek">${peek(S.nav[S.sel], [])}</aside></div>
+      <div class="foot"><span class="acts left">${recent.length ? '<button data-act="clear">Verlauf löschen</button>' : ''}</span>${actions()}</div>`;
   }
 
   /* ---------- in place of results: setup, reading files, errors, first use ---------- */
@@ -254,6 +258,7 @@
     if (said) {
       S.nav = [];
       html = messageHtml(said);
+      say(said.title + '. ' + said.text);
     } else if (!S.last) {
       html = homeHtml();
       if (html === null) {
@@ -264,6 +269,7 @@
       }
     } else {
       html = resultsHtml(S.last);
+      say(S.last.hits.length ? S.last.hits.length + ' Treffer' : 'Keine Treffer');
     }
     body.hidden = false;
     body.innerHTML = html;
@@ -273,7 +279,7 @@
 
   // Moves the highlight without rebuilding the list. It keeps its scroll position that way, and the
   // second click of a double click meets the same file as the first.
-  function select(n) { S.sel = n; S.userNav = true; paint(); }
+  function select(n) { S.sel = n; paint(); }
   function paint() {
     body.querySelectorAll('[data-n]').forEach(el => {
       const n = +el.dataset.n, on = n === S.sel, hk = el.querySelector('span.hk');
@@ -281,7 +287,7 @@
       if (hk) hk.innerHTML = hotkey(n);
     });
     body.querySelector('.peek').innerHTML = peek(S.nav[S.sel], queryWords());
-    body.querySelector('.acts').outerHTML = actions();
+    body.querySelector('.acts:not(.left)').outerHTML = actions();
     announce();
   }
 
@@ -299,20 +305,19 @@
     let html = newest ? `<div class="sec">Neueste in „${esc(S.scopes[0].label)}“</div>` : '';
     if (priors.length) html += `<div class="priors">Verstanden:${priors.map(p => {
       const off = S.disabled.has(p.key);
-      return `<span class="prior${off ? ' off' : ''}">${esc(p.label)}<button data-k="${esc(p.key)}" aria-label="${off ? 'Wieder berücksichtigen' : 'Nicht berücksichtigen'}">${off ? '↺' : '×'}</button></span>`;
+      return `<span class="prior${off ? ' off' : ''}">${esc(p.label)}<button data-k="${esc(p.key)}" aria-label="„${esc(p.label)}“ ${off ? 'wieder' : 'nicht'} berücksichtigen">${off ? UNDO_SVG : X_SVG}</button></span>`;
     }).join('')}</div>`;
     if (!hits.length) {
-      const sc = S.scopes[0];
-      html += `<div class="state">${dog()}<div><h2>Keine Treffer${sc ? ` in „${esc(sc.label)}“` : ''}</h2>${sc ? `<div class="btns"><button class="btn" data-act="everywhere">Überall suchen</button></div>` : ''}</div></div>`;
+      const sc = S.scopes[0], [a, b, c, ...more] = S.app.folders.map(f => esc(pretty(f)));
+      html += `<div class="state">${dog()}<div><h2>Keine Treffer${sc ? ` in „${esc(sc.label)}“` : ''}</h2>
+        ${q.value.trim() ? '<p>Versuch es mit weniger Wörtern oder nur mit einem Ort oder einem Jahr.</p>' : ''}${
+        sc ? '<div class="btns"><button class="btn" data-act="everywhere">Überall suchen</button></div>'
+          : a ? `<p>Durchsucht: ${[a, b, c].filter(Boolean).join(', ')}${more.length ? ` und ${more.length} weitere` : ''}</p><div class="btns"><button class="btn" data-flow="add_folders">Ordner hinzufügen</button></div>` : ''}</div></div>`;
     } else {
-      html += `<div class="cols"><div class="list" role="listbox" aria-label="Treffer">`;
-      if (strip.length) {
-        html += `<div class="sec">Fotos</div><div class="strip">${strip.map((h, i) => `
-          <div class="tile${i === S.sel ? ' on' : ''}"${option(i, i === S.sel)} data-n="${i}" draggable="true" aria-label="${esc(h.filename)}" title="${esc(h.filename)}"><div class="pic">${pic(h)}</div>${i < 9 ? `<b class="hk">${CMD}${i + 1}</b>` : ''}<span>${h.date ? esc(fmtDate(h.date)) : ''}</span></div>`).join('')}</div>`;
-        if (docs.length) html += `<div class="sec">Dokumente</div>`;
-      }
-      html += docs.map((h, j) => rowHtml(h, strip.length + j, words)).join('');
-      html += `</div><aside class="peek">${peek(S.nav[S.sel], words)}</aside></div>`;
+      const tiles = strip.map((h, i) => `
+          <div class="tile${i === S.sel ? ' on' : ''}"${option(i, i === S.sel)} data-n="${i}" draggable="true" aria-label="${esc(h.filename)}" title="${esc(h.filename)}"><div class="pic">${pic(h)}</div>${i < 9 ? `<b class="hk">${CMD}${i + 1}</b>` : ''}<span>${h.date ? esc(fmtDate(h.date)) : ''}</span></div>`).join('');
+      const rows = docs.map((h, j) => rowHtml(h, strip.length + j, words)).join('');
+      html += `<div class="cols">${list(tiles ? group('Fotos', `<div class="grid" role="presentation">${tiles}</div>`) + group('Dokumente', rows) : rows)}<aside class="peek">${peek(S.nav[S.sel], words)}</aside></div>`;
     }
     return html + `<div class="foot"><span class="stage">${hits.length} Treffer · ${resp.latency_ms} ms</span>${actions()}</div>`;
   }
@@ -326,10 +331,11 @@
     else if (at('.shot')) quickLook();
     else if (button) {
       const { k, act: kind, flow, example } = button.dataset;
-      if (k) { S.disabled.has(k) ? S.disabled.delete(k) : S.disabled.add(k); update(true); }
+      if (k) { S.disabled.has(k) ? S.disabled.delete(k) : S.disabled.add(k); S.disabledFor = start(); update(true); }
       else if (example) { q.value = example; onInput(); }
       else if (flow) B.runFlow(flow);
       else if (kind === 'everywhere') { clearScope(); update(); }
+      else if (kind === 'clear') { S.recent = []; saveHome(); render(); toast('Verlauf gelöscht'); }
       else whenReady(() => kind === 'look' ? quickLook() : act(kind));
     }
     if (!qlOpen()) q.focus(); // the keys work only there
@@ -342,21 +348,29 @@
     const el = e.target.closest('[data-n]'); if (!el) return;
     const h = S.nav[+el.dataset.n];
     B.drag(h.abs_path).then(() => { if (B.isMock) toast('Würde als Datei ziehen: ' + h.filename); },
-      err => toast(/^Die Datei liegt/.test(err) ? err : 'Konnte ' + h.filename + ' nicht ziehen. Wurde die Datei verschoben?'));
+      err => oops(/^Die Datei liegt/.test(err) ? err : 'Konnte ' + h.filename + ' nicht ziehen. Wurde die Datei verschoben?'));
   });
   body.addEventListener('error', e => { if (e.target.closest('.pic, .big')) e.target.outerHTML = pic({}); }, true);
   $('folders').onclick = toggleFolders;
 
   /* ---------- actions ---------- */
-  function toast(msg) {
+  // One hidden line for screen readers. It waits until typing pauses, so not every key is answered.
+  let sayTimer;
+  function say(text) {
+    clearTimeout(sayTimer); $('say').textContent = '';
+    if (text) sayTimer = setTimeout(() => { $('say').textContent = text; }, 600);
+  }
+  function toast(msg, ms = 2200) {
     document.querySelectorAll('.toast').forEach(t => t.remove());
     const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg; (qlOpen() || document.body).appendChild(t);
-    setTimeout(() => t.remove(), 2200);
+    setTimeout(() => t.remove(), ms);
+    say(msg);
   }
+  const oops = msg => toast(msg, 6000); // something went wrong: longer to read
   // Not saved before the stored list has been read, so a failed read can never overwrite it.
   function saveHome() {
     if (!S.homeLoaded) return;
-    B.saveHome({ pins: [...S.pins.values()], recent: S.recent }).catch(() => toast('Angeheftete und Verlauf wurden nicht gespeichert.'));
+    B.saveHome({ pins: [...S.pins.values()], recent: S.recent }).catch(() => oops('Angeheftete und Verlauf wurden nicht gespeichert.'));
   }
   function loadHome() {
     B.loadHome().then(home => {
@@ -364,16 +378,20 @@
       S.recent = [...S.recent, ...home.recent.filter(h => !S.recent.some(r => r.abs_path === h.abs_path))].slice(0, 5);
       S.homeLoaded = true;
       render();
-    }, () => toast('Angeheftete und Verlauf konnten nicht geladen werden.'));
+    }, () => oops('Angeheftete und Verlauf konnten nicht geladen werden.'));
   }
   function act(kind) {
     const h = S.nav[S.sel]; if (!h) return;
     if (kind === 'open' || kind === 'reveal') {
-      S.recent = [h, ...S.recent.filter(r => r.abs_path !== h.abs_path)].slice(0, 5);
       (kind === 'open' ? B.open : B.reveal)(h.abs_path).then(
-        () => { if (B.isMock) toast((kind === 'open' ? 'Würde öffnen: ' : 'Würde im Ordner zeigen: ') + h.filename); },
-        err => toast(/^Fotos darf/.test(err) ? err : 'Konnte ' + h.filename + ' nicht öffnen. Wurde die Datei verschoben?'));
-      saveHome();
+        () => {
+          S.recent = [h, ...S.recent.filter(r => r.abs_path !== h.abs_path)].slice(0, 5); saveHome();
+          if (B.isMock) toast((kind === 'open' ? 'Würde öffnen: ' : 'Würde im Ordner zeigen: ') + h.filename);
+        },
+        err => oops(/^Fotos darf/.test(err) ? err : 'Konnte ' + h.filename + ' nicht öffnen. Wurde die Datei verschoben?'));
+    }
+    if (kind === 'forget') {
+      S.recent = S.recent.filter(r => r.abs_path !== h.abs_path); saveHome(); render(); toast('Aus dem Verlauf entfernt: ' + h.filename);
     }
     if (kind === 'copy') {
       try { navigator.clipboard.writeText(h.abs_path).then(() => toast('Pfad kopiert'), () => toast(h.abs_path)); } catch (e) { toast(h.abs_path); }
@@ -395,7 +413,7 @@
       const ql = document.querySelector('.ql');
       if (here && photo) { if (url && ql && ql.hit === h) sharpen(ql, url); }
       else if (here && S.nav[S.sel] === h) showPreview(h, url); // not over a newer selection
-    }, err => toast(/^Die Datei liegt/.test(err) ? err : 'Keine Vorschau für ' + h.filename + '. Wurde die Datei verschoben?'));
+    }, err => oops(/^Die Datei liegt/.test(err) ? err : 'Keine Vorschau für ' + h.filename + '. Wurde die Datei verschoben?'));
   }
   function showPreview(h, url) {
     let ql = document.querySelector('.ql');
@@ -405,9 +423,9 @@
       const photo = h.modality === 'photo' && h.thumbnail_path;
       ql = document.createElement('dialog'); ql.className = 'ql'; ql.hit = h;
       ql.setAttribute('aria-label', 'Vorschau von ' + h.filename);
-      ql.innerHTML = `<div class="card" tabindex="-1" autofocus><header><b>${esc(h.filename)}</b><span>Leertaste oder Esc schließt</span><button aria-label="Vorschau schließen">×</button></header><div class="content${photo ? '' : ' fly'}">${
+      ql.innerHTML = `<div class="card" tabindex="-1" autofocus><header><b>${esc(h.filename)}</b><span>Esc schließt</span><button aria-label="Vorschau schließen">${X_SVG}</button></header><div class="content${photo ? '' : ' fly'}">${
         photo ? `<img class="fly" src="${thumb(h)}" alt="${esc(h.filename)}">` : url ? `<img src="${url}" alt="${h.modality === 'photo' ? '' : 'Erste Seite von '}${esc(h.filename)}">`
-          : h.modality === 'photo' ? `<div class="big">${pic(h)}</div>` : `<div class="page"><div class="ln" style="width:40%"></div><p>${esc(h.snippet || '')}</p><div class="ln"></div><div class="ln" style="width:85%"></div><div class="ln" style="width:70%"></div></div>`
+          : h.modality === 'photo' ? `<div class="big">${pic(h)}</div>` : quote(h, [])
       }</div></div>`;
       const img = ql.querySelector('img.fly'), shown = photo && body.querySelector('.on img');
       if (shown && shown.naturalWidth) img.style.setProperty('--ratio', shown.naturalWidth / shown.naturalHeight);
@@ -431,7 +449,7 @@
   const calm = matchMedia('(prefers-reduced-motion: reduce)');
   const REST = { transform: 'none', clipPath: 'inset(0px round 8px)', opacity: 1 };
   // The largest copy on screen: the preview column, in a narrow window the row or tile.
-  const anchor = () => [...body.querySelectorAll('.shot img, .shot .page, .shot .nopic, .on img, .on .nopic, .on .doc-ico')].filter(el => el.offsetWidth).sort((a, b) => b.offsetWidth - a.offsetWidth)[0];
+  const anchor = () => [...body.querySelectorAll('.shot img, .shot .quote, .shot .nopic, .on img, .on .nopic, .on .doc-ico')].filter(el => el.offsetWidth).sort((a, b) => b.offsetWidth - a.offsetWidth)[0];
   // `el` (without its transform) laid over `src`: scaled evenly, the overhang cut off like object-fit: cover.
   function over(src, el) {
     const s = src.getBoundingClientRect(), f = el.getBoundingClientRect();
@@ -464,60 +482,82 @@
   }
 
   /* ---------- keyboard ---------- */
+  // While typing the window only grows; it shrinks once the typing pauses, not with every letter.
+  let holdTimer;
+  function holdHeight() {
+    panel.style.minHeight = panel.offsetHeight + 'px';
+    clearTimeout(holdTimer); holdTimer = setTimeout(() => { panel.style.minHeight = ''; }, 500);
+  }
   function onInput() {
-    ++S.reqId; S.next = null;
-    if (!q.value.startsWith('/')) S.kept = '';
-    if (!autoScope()) update();
+    S.next = null;
+    if (!isFolderMode()) S.kept = '';
+    // Hints that were switched off belong to one search; one that starts differently is a new one.
+    if (!S.kept && start() !== S.disabledFor) S.disabled.clear();
+    holdHeight(); update();
+  }
+  // One row up or down in the photo grid, from its last row on to the documents.
+  function gridStep(tiles, down) {
+    const cols = tiles.filter(t => t.offsetTop === tiles[0].offsetTop).length, last = tiles.length - 1;
+    if (!down) return S.sel >= cols ? S.sel - cols : S.sel;
+    if (Math.floor(S.sel / cols) < Math.floor(last / cols)) return Math.min(S.sel + cols, last);
+    return S.nav.length > tiles.length ? tiles.length : S.sel;
   }
   q.addEventListener('input', onInput);
   q.addEventListener('keydown', e => {
     const folderMode = isFolderMode();
     const n = folderMode ? S.sugg.length : S.nav.length;
     const atEnd = q.selectionStart === q.value.length;
-    const inStrip = !!body.querySelector('.tile.on');
+    const tiles = [...body.querySelectorAll('.tile')], inGrid = !folderMode && S.sel < tiles.length;
+    const cmd = e.metaKey || e.ctrlKey;
     const move = to => {
       e.preventDefault(); if (!n) return;
       if (!folderMode) { select(to); return showSelected(); }
       S.sel = to; renderSuggestions(q.value.slice(1));
     };
-    if (e.key === 'ArrowDown' || (e.key === 'ArrowRight' && inStrip && atEnd)) {
-      return move(Math.min(S.sel + 1, n - 1));
+    if (e.key === 'ArrowDown') return move(inGrid ? gridStep(tiles, true) : Math.min(S.sel + 1, n - 1));
+    if (e.key === 'ArrowUp') return move(inGrid ? gridStep(tiles, false) : Math.max(S.sel - 1, 0));
+    if (e.key === 'ArrowRight' && inGrid && atEnd) return move(Math.min(S.sel + 1, tiles.length - 1));
+    if (e.key === 'ArrowLeft' && inGrid && atEnd && S.sel) return move(S.sel - 1); // from the first photo the cursor moves
+    if (folderMode && (e.key === 'Tab' || e.key === 'Enter')) {
+      e.preventDefault(); // the answer can turn `/Fotos Hund` into a search
+      return whenReady(() => { if (isFolderMode()) acceptSuggestion(S.sel); else if (e.key === 'Enter') act(cmd ? 'reveal' : 'open'); });
     }
-    if (e.key === 'ArrowUp' || (e.key === 'ArrowLeft' && inStrip && atEnd)) {
-      return move(Math.max(S.sel - 1, 0));
-    }
-    if (folderMode && (e.key === 'Tab' || e.key === 'Enter')) { e.preventDefault(); return whenReady(() => acceptSuggestion(S.sel)); }
     if (e.key === 'Backspace' && q.selectionStart === 0 && q.selectionEnd === 0 && S.scopes.length) { e.preventDefault(); clearScope(); return update(); }
-    if ((e.metaKey || e.ctrlKey) && /^[1-9]$/.test(e.key) && !folderMode) {
+    if (cmd && /^[1-9]$/.test(e.key) && !folderMode) {
       e.preventDefault();
       return whenReady(() => { if (S.nav[+e.key - 1]) { select(+e.key - 1); act('open'); } });
     }
     if (e.altKey && e.code === 'KeyP') { e.preventDefault(); return whenReady(() => act('pin')); }
-    if (e.key === 'Enter') { e.preventDefault(); return whenReady(() => act(e.metaKey || e.ctrlKey ? 'reveal' : 'open')); }
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'c' && q.selectionStart === q.selectionEnd) { e.preventDefault(); return whenReady(() => act('copy')); }
-    if (e.key === ' ' && S.userNav && S.nav[S.sel]) { e.preventDefault(); return quickLook(); }
+    if (e.key === 'Enter') { e.preventDefault(); return whenReady(() => act(cmd ? 'reveal' : 'open')); }
+    if (cmd && e.key.toLowerCase() === 'y') { e.preventDefault(); return whenReady(quickLook); } // as in the Finder
+    if (cmd && e.key.toLowerCase() === 'c' && q.selectionStart === q.selectionEnd) { e.preventDefault(); return whenReady(() => act('copy')); }
     if (e.key === 'Escape') {
       e.preventDefault();
       if (S.kept) toggleFolders();
-      else if (q.value || S.scopes.length) { q.value = ''; clearScope(); update(); } else setOpen(false);
+      else if (q.value || S.scopes.length) { q.value = ''; S.disabled.clear(); clearScope(); update(); } else setOpen(false);
     }
   });
   document.addEventListener('keydown', e => {
     const ql = qlOpen(); if (!ql) return;
     const open = e.key === 'Enter' && e.target.tagName !== 'BUTTON';
-    if (e.key !== ' ' && e.key !== 'Escape' && !open) return;
+    const look = (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y';
+    if (e.key !== ' ' && e.key !== 'Escape' && !look && !open) return;
     e.preventDefault(); e.stopPropagation();
-    if (e.repeat) return; // a held space bar would open and close in turn
+    if (e.repeat) return; // a held key would open and close in turn
     fly(ql, false);
     if (open) act(e.metaKey || e.ctrlKey ? 'reveal' : 'open');
   }, true);
+  // The photos show their number only while the key for it is held.
+  const showNumbers = e => document.body.classList.toggle('numbers', !!(e.metaKey || e.ctrlKey));
+  document.addEventListener('keydown', showNumbers); document.addEventListener('keyup', showNumbers);
+  window.addEventListener('blur', showNumbers);
   $('reopen').onclick = () => setOpen(true);
 
   /* ---------- start ---------- */
   if (B.isMock) {
     $('helper').hidden = false;
     $('exs').querySelectorAll('.ex').forEach(b => b.onclick = () => {
-      setOpen(true); clearScope(); S.disabled.clear();
+      setOpen(true); clearScope();
       q.value = b.textContent; onInput(); q.focus();
     });
     q.value = '/Fotos Hund im Schnee'; onInput();

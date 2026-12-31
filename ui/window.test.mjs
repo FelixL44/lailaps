@@ -25,18 +25,17 @@ async function inPage() {
   type('Hund'); press('Enter'); type('Hund im'); await wait(150);
   check(!opened.length, 'typing on calls Enter off');
 
-  // Double click into a scrolled list and a scrolled photo strip.
-  for (const [box, item] of [['.list', '.row'], ['.strip', '.tile']]) {
+  // Double click into a scrolled list and into the photo grid.
+  for (const item of ['.row', '.tile']) {
     type('Fotos letzten Sommer'); await wait(150);
-    const el = body.querySelector(box); el.style.maxHeight = '260px';
-    el.scrollTop = el.scrollLeft = 9999;
-    const { top, left } = el.scrollTop ? { top: el.scrollTop, left: 0 } : { top: 0, left: el.scrollLeft };
-    check(top || left, box + ' does not scroll');
-    const r = [...body.querySelectorAll(item)].pop().getBoundingClientRect();
+    const el = body.querySelector('.list'); el.style.maxHeight = '200px';
+    el.scrollTop = item === '.row' ? 9999 : 60;
+    check(el.scrollTop, 'the list does not scroll');
+    const r = [...body.querySelectorAll(item)].at(item === '.row' ? -1 : 5).getBoundingClientRect();
     const at = () => document.elementFromPoint(r.x + r.width / 2, r.y + 20);
     const name = at().closest('[data-n]').querySelector('.name')?.textContent || at().closest('[data-n]').title;
     q.blur(); at().click(); at().click(); at().dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
-    check(opened.pop()?.endsWith(name), box + ': opened another file than ' + name);
+    check(opened.pop()?.endsWith(name), item + ': opened another file than ' + name);
     check(document.activeElement === q, 'the keys are dead after a click');
   }
 
@@ -53,6 +52,54 @@ async function inPage() {
   press('ArrowRight'); await wait(500);
   check(asked === 2 && !body.querySelector('.nopic'), 'thumbnails were not asked for again');
   check(body.querySelector('.on').dataset.n === '1', 'the selection moved');
+
+  // The photo grid: one row down and up, then on to the documents and back.
+  type('Fotos Hund Schnee Rechnung'); await wait(150);
+  const at = () => +body.querySelector('.on').dataset.n, tiles = [...body.querySelectorAll('.tile')];
+  const cols = tiles.filter(t => t.offsetTop === tiles[0].offsetTop).length;
+  check(cols > 1 && tiles.length > cols && body.querySelector('.row'), 'not a grid with documents below');
+  press('ArrowDown'); check(at() === cols, 'down is the next row');
+  press('ArrowUp'); check(at() === 0, 'up is the row before');
+  for (let i = 0; i <= Math.floor((tiles.length - 1) / cols); i++) press('ArrowDown');
+  check(at() === tiles.length, 'down leaves the grid'); press('ArrowUp'); check(at() === tiles.length - 1, 'up enters it');
+
+  // The space bar types, also after a selection; the preview has its own key.
+  check(q.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', cancelable: true })), 'the space bar does not type');
+  press('y', { ctrlKey: true }); await wait(50); check(document.querySelector('.ql[open]'), 'no preview');
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); check(!document.querySelector('.ql[open]'), 'the preview stays');
+
+  // A hint stays off while the search goes on, and comes back with the next one.
+  const off = () => body.querySelectorAll('.prior.off').length;
+  type('Fotos Sommer'); await wait(150); body.querySelector('.prior button').click(); await wait(150);
+  type('Fotos Sommer Meer'); await wait(150); check(off() === 1, 'the hint came back');
+  type('Garten Fotos'); await wait(150); check(off() === 0 && body.querySelector('.prior'), 'the hint is still off');
+
+  // Folder names with spaces, with and without words behind them.
+  const scope = () => document.querySelector('.scope')?.textContent || '';
+  type('/Urlaub Bar'); await wait(150); check(/Urlaub Bariloche/.test(body.textContent) && !scope(), 'the space ended the name');
+  for (const [text, folder, rest] of [['/Urlaub Bariloche See', 'Urlaub Bariloche', 'See'], ['/Fotos Hund im Schnee', 'Fotos', 'Hund im Schnee']]) {
+    type(text); await wait(200); check(scope().startsWith(folder) && q.value === rest, text + ': ' + scope() + '|' + q.value); press('Escape');
+  }
+  type('/Gibtsnicht Hund'); press('Enter'); await wait(150); check(/Kein Ordner/.test(body.textContent) && !opened.length, 'unknown folder');
+
+  // Only what really opened is remembered, and it can be forgotten.
+  press('Escape'); body.querySelector('[data-act=clear]').click();
+  const saved = []; B.saveHome = async home => { saved.push(home.recent.length); };
+  const open = B.open; B.open = () => Promise.reject('gone');
+  type('Mietvertrag'); press('Enter'); await wait(150); check(!saved.length, 'remembered a file that did not open');
+  B.open = open;
+  for (const text of ['Apfelkuchen', 'Haushaltsbuch']) { type(text); press('Enter'); await wait(150); }
+  press('Escape'); press('ArrowDown'); press('ArrowDown'); // below the two pinned examples
+  body.querySelector('[data-act=forget]').click(); body.querySelector('[data-act=clear]').click();
+  check(saved.join() === '1,2,1,0' && !/Zuletzt/.test(body.textContent), 'history: ' + saved);
+
+  // Nothing found: says where it looked, tells screen readers, and the window did not jump while typing.
+  const panel = document.getElementById('panel');
+  type('Fotos'); await wait(150); const tall = panel.offsetHeight;
+  type('xyzq'); await wait(150); check(panel.offsetHeight === tall, 'the window jumps');
+  check(/Durchsucht: ~/.test(body.textContent) && body.querySelector('[data-flow=add_folders]'), 'no next step');
+  await wait(600); check(panel.offsetHeight < tall, 'the window stays tall');
+  check(document.getElementById('say').textContent === 'Keine Treffer', 'screen readers hear nothing');
 }
 
 const CHROME = [process.env.CHROME, '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',

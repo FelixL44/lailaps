@@ -34,7 +34,7 @@
     // Pins and history; the shell keeps them encrypted next to the index.
     loadHome: () => tauri ? tauri.core.invoke('load_home') : Promise.resolve({ pins: root.LailapsMock.examplePins(), recent: [] }),
     saveHome: home => tauri ? tauri.core.invoke('save_home', { home }) : Promise.resolve(),
-    // The buttons of the messages from the shell: download, folders, reindex, restart.
+    // The buttons of the messages from the shell: download, folders, add_folders, reindex, restart.
     runFlow: flow => tauri ? tauri.core.invoke('run_flow', { flow }) : Promise.resolve(),
     hide: () => tauri.core.invoke('hide_window'),
     fit: height => tauri.core.invoke('fit_window', { height }),
