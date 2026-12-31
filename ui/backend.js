@@ -4,8 +4,9 @@
   'use strict';
   const tauri = root.__TAURI__;
 
+  const LIMIT = 14;
   const requests = {
-    search: ({ query, requestId, scope, disabledPriors, limit = 14 }) =>
+    search: ({ query, requestId, scope, disabledPriors, limit = LIMIT }) =>
       ({ type: 'search', query, limit, request_id: requestId, scope, disabled_priors: disabledPriors }),
     listFolders: (prefix, limit = 20) => ({ type: 'list_folders', prefix, limit }),
   };
@@ -21,6 +22,7 @@
   root.Backend = {
     isMock: !tauri,
     requests,
+    limit: LIMIT,
     search: opts => call(requests.search(opts)),
     listFolders: (prefix, limit) => call(requests.listFolders(prefix, limit)),
     // The daemon sends thumbnails inline (its cache on disk is encrypted, FEL-226); anything else is dropped.

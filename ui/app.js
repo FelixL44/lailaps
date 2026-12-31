@@ -20,7 +20,7 @@
   const fmtDate = d => { const [y, m] = d.split('-'); return MONTHS[+m - 1] + ' ' + y; };
   // The keys work with both modifiers everywhere; the hints show the ones this system has.
   const MAC = /Mac/.test(navigator.platform);
-  const CMD = MAC ? '⌘' : 'Ctrl+', ALT = MAC ? '⌥' : 'Alt+';
+  const CMD = MAC ? '⌘' : 'Strg+', ALT = MAC ? '⌥' : 'Alt+';
   // The input keeps the focus, so screen readers learn the selection through aria-activedescendant.
   const option = (n, on) => ` id="opt${n}" role="option" aria-selected="${on}"`;
   const ext = f => (f.match(/\.([a-z0-9]+)$/i) || [, '?'])[1].toUpperCase();
@@ -182,7 +182,7 @@
     const vis = h.modality === 'photo' ? `<div class="big">${pic(h)}</div>` : quote(h, words);
     return `<button class="shot" aria-label="Große Vorschau von ${esc(h.filename)}">${vis}</button><h3>${esc(h.filename)}</h3><div class="badge">${esc(h.badge)}</div>
       ${h.reasons.length ? `<div class="lbl">Gefunden über</div><div class="why">${h.reasons.map(r => `<span>${esc(r.label)}</span>`).join('')}</div>` : ''}
-      <div class="lbl">Ort</div><div class="path">${esc(pretty(parentOf(h.abs_path)))}/</div><button class="btn" data-act="copy">Pfad kopieren</button>${
+      <div class="lbl">Ordner</div><div class="path">${esc(pretty(parentOf(h.abs_path)))}/</div><button class="btn" data-act="copy">Pfad kopieren</button>${
       !S.last && !S.pins.has(h.abs_path) ? '<button class="btn" data-act="forget">Aus Verlauf entfernen</button>' : ''}`; // no answer: the list for the empty field
   }
   const revealLabel = h => !MAC ? 'Im Explorer zeigen' : /\.photoslibrary\//.test(h.abs_path) ? 'In Fotos zeigen' : 'Im Finder zeigen';
@@ -207,7 +207,7 @@
       <div class="row${i === S.sel ? ' on' : ''}"${option(i, i === S.sel)} data-i="${i}"${s.sub ? ' style="padding-left:34px"' : ''}>
         <div class="ico">${FOLDER_SVG}</div>
         <div style="min-width:0"><div class="name">${s.all ? 'Alle „' + esc(s.label) + '“' : esc(s.label)}</div><div class="sub">${esc(s.hint)}</div></div>
-        <div class="count">${s.count} Dateien</div>
+        <div class="count">${s.count === 1 ? '1 Datei' : s.count + ' Dateien'}</div>
       </div>`).join('')}</div>
       <div class="foot"><span class="keys"><span><kbd>Tab</kbd>übernehmen</span><span><kbd>↑</kbd><kbd>↓</kbd>wählen</span></span></div>`;
     announce(); say(S.sugg.length === 1 ? '1 Ordner' : S.sugg.length + ' Ordner zur Auswahl');
@@ -269,7 +269,7 @@
       }
     } else {
       html = resultsHtml(S.last);
-      say(S.last.hits.length ? S.last.hits.length + ' Treffer' : 'Keine Treffer');
+      say(countText(S.last));
     }
     body.hidden = false;
     body.innerHTML = html;
@@ -291,6 +291,8 @@
     announce();
   }
 
+  // A full answer was cut off at the limit, so its length is not the number of files that match.
+  const countText = ({ hits: { length: n } }) => !n ? 'Keine Treffer' : n < B.limit ? n + ' Treffer' : `Die ${n} ${q.value.trim() ? 'besten' : 'neuesten'} Treffer`;
   function resultsHtml(resp) {
     const { hits, priors } = resp, words = queryWords();
     const photos = hits.filter(h => h.modality === 'photo');
@@ -302,7 +304,7 @@
 
     // No query, only a folder: its newest files in date order, photos and documents mixed.
     const newest = !q.value.trim() && S.scopes.length && hits.length;
-    let html = newest ? `<div class="sec">Neueste in „${esc(S.scopes[0].label)}“</div>` : '';
+    let html = '';
     if (priors.length) html += `<div class="priors">Verstanden:${priors.map(p => {
       const off = S.disabled.has(p.key);
       return `<span class="prior${off ? ' off' : ''}">${esc(p.label)}<button data-k="${esc(p.key)}" aria-label="„${esc(p.label)}“ ${off ? 'wieder' : 'nicht'} berücksichtigen">${off ? UNDO_SVG : X_SVG}</button></span>`;
@@ -312,14 +314,14 @@
       html += `<div class="state">${dog()}<div><h2>Keine Treffer${sc ? ` in „${esc(sc.label)}“` : ''}</h2>
         ${q.value.trim() ? '<p>Versuch es mit weniger Wörtern oder nur mit einem Ort oder einem Jahr.</p>' : ''}${
         sc ? '<div class="btns"><button class="btn" data-act="everywhere">Überall suchen</button></div>'
-          : a ? `<p>Durchsucht: ${[a, b, c].filter(Boolean).join(', ')}${more.length ? ` und ${more.length} weitere` : ''}</p><div class="btns"><button class="btn" data-flow="add_folders">Ordner hinzufügen</button></div>` : ''}</div></div>`;
+          : a ? `<p>Durchsucht: ${[a, b, c].filter(Boolean).join(', ')}${more.length ? ` und ${more.length === 1 ? '1 weiterer' : more.length + ' weitere'}` : ''}</p><div class="btns"><button class="btn" data-flow="add_folders">Ordner hinzufügen</button></div>` : ''}</div></div>`;
     } else {
       const tiles = strip.map((h, i) => `
           <div class="tile${i === S.sel ? ' on' : ''}"${option(i, i === S.sel)} data-n="${i}" draggable="true" aria-label="${esc(h.filename)}" title="${esc(h.filename)}"><div class="pic">${pic(h)}</div>${i < 9 ? `<b class="hk">${CMD}${i + 1}</b>` : ''}<span>${h.date ? esc(fmtDate(h.date)) : ''}</span></div>`).join('');
       const rows = docs.map((h, j) => rowHtml(h, strip.length + j, words)).join('');
-      html += `<div class="cols">${list(tiles ? group('Fotos', `<div class="grid" role="presentation">${tiles}</div>`) + group('Dokumente', rows) : rows)}<aside class="peek">${peek(S.nav[S.sel], words)}</aside></div>`;
+      html += `<div class="cols">${list(tiles ? group('Fotos', `<div class="grid" role="presentation">${tiles}</div>`) + group('Dokumente', rows) : newest ? group(`Neueste in „${esc(S.scopes[0].label)}“`, rows) : rows)}<aside class="peek">${peek(S.nav[S.sel], words)}</aside></div>`;
     }
-    return html + `<div class="foot"><span class="stage">${hits.length} Treffer · ${resp.latency_ms} ms</span>${actions()}</div>`;
+    return html + (hits.length ? `<div class="foot"><span class="stage">${countText(resp)}</span>${actions()}</div>` : '');
   }
 
   /* ---------- mouse ---------- */
@@ -348,7 +350,7 @@
     const el = e.target.closest('[data-n]'); if (!el) return;
     const h = S.nav[+el.dataset.n];
     B.drag(h.abs_path).then(() => { if (B.isMock) toast('Würde als Datei ziehen: ' + h.filename); },
-      err => oops(/^Die Datei liegt/.test(err) ? err : 'Konnte ' + h.filename + ' nicht ziehen. Wurde die Datei verschoben?'));
+      failed(`Konnte ${h.filename} nicht ziehen.`));
   });
   body.addEventListener('error', e => { if (e.target.closest('.pic, .big')) e.target.outerHTML = pic({}); }, true);
   $('folders').onclick = toggleFolders;
@@ -367,6 +369,15 @@
     say(msg);
   }
   const oops = msg => toast(msg, 6000); // something went wrong: longer to read
+  // The reasons the shell knows (`checked_hit` and its callers in crates/lailaps-app).
+  const REASON = {
+    moved: 'Die Datei liegt dort nicht mehr. Wurde sie verschoben oder gelöscht, oder fehlt ein Laufwerk?',
+    denied: 'Lailaps darf diesen Ordner nicht lesen.',
+    blocked: 'Bei Programmen und Skripten macht Lailaps das aus Sicherheitsgründen nicht.',
+    cloud: 'Die Datei liegt nur in der Cloud. „Öffnen“ lädt sie herunter.',
+    photos: 'Erlaube es Lailaps unter Systemeinstellungen › Datenschutz & Sicherheit › Automation.',
+  };
+  const failed = (what, otherwise = 'Versuch es noch einmal.') => err => oops(`${what} ${REASON[err] || otherwise}`);
   // Not saved before the stored list has been read, so a failed read can never overwrite it.
   function saveHome() {
     if (!S.homeLoaded) return;
@@ -388,7 +399,8 @@
           S.recent = [h, ...S.recent.filter(r => r.abs_path !== h.abs_path)].slice(0, 5); saveHome();
           if (B.isMock) toast((kind === 'open' ? 'Würde öffnen: ' : 'Würde im Ordner zeigen: ') + h.filename);
         },
-        err => oops(/^Fotos darf/.test(err) ? err : 'Konnte ' + h.filename + ' nicht öffnen. Wurde die Datei verschoben?'));
+        kind === 'open' ? failed(`Konnte ${h.filename} nicht öffnen.`, 'Vielleicht fehlt ein Programm für diese Dateiart.')
+          : failed(`Konnte ${h.filename} nicht ${revealLabel(h).replace(/^I/, 'i')}.`));
     }
     if (kind === 'forget') {
       S.recent = S.recent.filter(r => r.abs_path !== h.abs_path); saveHome(); render(); toast('Aus dem Verlauf entfernt: ' + h.filename);
@@ -413,7 +425,7 @@
       const ql = document.querySelector('.ql');
       if (here && photo) { if (url && ql && ql.hit === h) sharpen(ql, url); }
       else if (here && S.nav[S.sel] === h) showPreview(h, url); // not over a newer selection
-    }, err => oops(/^Die Datei liegt/.test(err) ? err : 'Keine Vorschau für ' + h.filename + '. Wurde die Datei verschoben?'));
+    }, failed(`Keine Vorschau für ${h.filename}.`));
   }
   function showPreview(h, url) {
     let ql = document.querySelector('.ql');

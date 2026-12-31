@@ -47,7 +47,7 @@ async function inPage() {
     return resp;
   };
   type('Fotos'); await wait(150);
-  check(body.querySelectorAll('[data-n]').length === parseInt(body.querySelector('.stage').textContent, 10), 'hits are missing');
+  check(body.querySelectorAll('[data-n]').length === +body.querySelector('.stage').textContent.match(/\d+/)[0], 'hits are missing');
   check(body.querySelector('.tile .nopic') && !body.querySelector('img[src=""]'), 'no placeholder');
   press('ArrowRight'); await wait(500);
   check(asked === 2 && !body.querySelector('.nopic'), 'thumbnails were not asked for again');
@@ -82,11 +82,18 @@ async function inPage() {
   }
   type('/Gibtsnicht Hund'); press('Enter'); await wait(150); check(/Kein Ordner/.test(body.textContent) && !opened.length, 'unknown folder');
 
+  // Counts: a cut-off answer does not pass for a total, one file is not "1 Dateien".
+  type('Fotos letzten Sommer'); await wait(150); check(body.querySelector('.stage').textContent === 'Die 14 besten Treffer', 'the limit looks like a total');
+  type('/Wohnung'); await wait(150); check(/2 Dateien/.test(body.textContent), 'plural');
+  type('/Vorträge'); await wait(150); check(/1 Datei$/.test(body.querySelector('.count').textContent), 'singular');
+  press('Enter'); await wait(150); check(body.querySelector('.list .sec')?.textContent === 'Neueste in „Vorträge“', 'the heading is outside the list'); press('Escape');
+
   // Only what really opened is remembered, and it can be forgotten.
   press('Escape'); body.querySelector('[data-act=clear]').click();
   const saved = []; B.saveHome = async home => { saved.push(home.recent.length); };
-  const open = B.open; B.open = () => Promise.reject('gone');
+  const open = B.open; B.open = () => Promise.reject('blocked');
   type('Mietvertrag'); press('Enter'); await wait(150); check(!saved.length, 'remembered a file that did not open');
+  check(/Mietvertrag_Wohnung.pdf nicht öffnen. Bei Programmen/.test(document.querySelector('.toast').textContent), 'the wrong reason');
   B.open = open;
   for (const text of ['Apfelkuchen', 'Haushaltsbuch']) { type(text); press('Enter'); await wait(150); }
   press('Escape'); press('ArrowDown'); press('ArrowDown'); // below the two pinned examples

@@ -10,7 +10,7 @@ mod drag;
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -210,9 +210,7 @@ fn show_in_photos(uuid: &str) -> Result<bool, String> {
     }
     let out = cmd.arg(format!("{uuid}/L0/001")).output().map_err(|e| e.to_string())?;
     if String::from_utf8_lossy(&out.stderr).contains("-1743") {
-        return Err("Fotos darf noch nicht gesteuert werden. Erlaube es unter Systemeinstellungen › \
-                    Datenschutz & Sicherheit › Automation."
-            .into());
+        return Err("photos".into());
     }
     Ok(out.status.success())
 }
@@ -446,10 +444,17 @@ fn checked_hit(hits: &HashSet<String>, path: &str) -> Result<PathBuf, String> {
     if !hits.contains(path) {
         return Err("only search hits can be opened".into());
     }
-    let real = std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
+    let real = std::fs::canonicalize(path).map_err(|e| match e.kind() {
+        ErrorKind::NotFound => "moved".into(),
+        ErrorKind::PermissionDenied => "denied".into(),
+        _ => format!("{path}: {e}"),
+    })?;
     let ext = real.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    if !real.is_file() || BLOCKED_EXTENSIONS.contains(&ext.as_str()) {
-        return Err(format!("not opened (not a regular file, or an executable type): {path}"));
+    if BLOCKED_EXTENSIONS.contains(&ext.as_str()) {
+        return Err("blocked".into());
+    }
+    if !real.is_file() {
+        return Err("moved".into()); // something else has its place now
     }
     Ok(PathBuf::from(path))
 }
@@ -460,7 +465,7 @@ fn checked_local_hit(state: &AppState, path: &str) -> Result<PathBuf, String> {
     let p = checked_hit(&state.hits.lock().unwrap(), path)?;
     let source = default_provenance_reader().inspect(&p).map_err(|e| format!("{e:#}"))?;
     if source.cloud_state.is_cloud_stub() {
-        return Err("Die Datei liegt nur in der Cloud. Mit Enter öffnen lädt sie herunter.".into());
+        return Err("cloud".into());
     }
     Ok(p)
 }
@@ -1164,9 +1169,11 @@ mod tests {
         let hits: HashSet<String> = [s(&doc), s(&exe), s(dir.path())].into_iter().collect();
 
         assert_eq!(checked_hit(&hits, &s(&doc)).unwrap(), doc);
-        assert!(checked_hit(&hits, &s(&exe)).is_err(), "executable type");
+        assert_eq!(checked_hit(&hits, &s(&exe)).unwrap_err(), "blocked");
         assert!(checked_hit(&hits, &s(&other)).is_err(), "not a hit");
         assert!(checked_hit(&hits, &s(dir.path())).is_err(), "not a regular file");
+        std::fs::remove_file(&doc).unwrap();
+        assert_eq!(checked_hit(&hits, &s(&doc)).unwrap_err(), "moved");
     }
 
     /// The window then shows the text snippet, not an error.
