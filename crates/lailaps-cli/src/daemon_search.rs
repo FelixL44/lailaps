@@ -12,7 +12,7 @@ use lailaps_core::IndexKey;
 use lailaps_ingest::{DetailedHit, HybridIndex, SearchOpts};
 use lailaps_ipc::{FolderDto, HitModality, HitReasonDto, IpcResponse, QueryPriorDto, ReasonKind, SearchHitDto};
 use lailaps_search::priors::{FileType, QueryModality, Season, TimeHint};
-use lailaps_search::SearchResultHit;
+use lailaps_search::{ascii_fold_lowercase, is_stopword, SearchResultHit};
 use tokio::sync::oneshot;
 
 /// Upper bound on `limit` from the socket; the UI asks for 14 hits and 20–50 folders.
@@ -140,8 +140,7 @@ fn error(message: &str) -> IpcResponse {
 /// hash so renames keep their thumbnail and no path leaks into a file name. Each thumbnail is
 /// sealed with the index key (FEL-226) and reaches the UI as a `data:` URL, never as a plaintext
 /// file. A separate thread fills the cache after the answer is sent, so a search never waits for
-/// image decoding: a photo gets its thumbnail from the next answer on (usually the refined stage
-/// ~250 ms later).
+/// image decoding: a photo gets its thumbnail from the next answer on (the window asks again).
 struct Thumbs {
     dir: PathBuf,
     key: Arc<IndexKey>,
@@ -203,7 +202,7 @@ fn answer(
     thumbs: Option<&Thumbs>,
     offline: &[PathBuf],
 ) -> IpcResponse {
-    let to_dto = |(i, d): (usize, DetailedHit)| hit_dto(d, thumbs.filter(|_| i < MAX_THUMBS), offline);
+    let to_dto = |(i, d): (usize, DetailedHit)| hit_dto(d, &job.query, thumbs.filter(|_| i < MAX_THUMBS), offline);
     let off = |prefix: &str| job.disabled_priors.iter().any(|k| k.starts_with(prefix));
     let opts = SearchOpts { modality_prior: !off("kind:"), time_prior: !off("time") };
     let limit = job.limit.clamp(1, MAX_LIMIT);
@@ -232,17 +231,17 @@ fn answer(
     }
 }
 
-fn hit_dto(d: DetailedHit, thumbs: Option<&Thumbs>, offline: &[PathBuf]) -> SearchHitDto {
+fn hit_dto(d: DetailedHit, query: &str, thumbs: Option<&Thumbs>, offline: &[PathBuf]) -> SearchHitDto {
     let mut reasons = Vec::new();
     let mut add = |kind, label: String| reasons.push(HitReasonDto { kind, label });
     if d.keyword {
-        add(ReasonKind::Text, "Stichwort".into());
+        add(ReasonKind::Text, contains_label(query, &d));
     }
     if d.semantic {
-        add(ReasonKind::Text, "Inhalt".into());
+        add(ReasonKind::Text, "ähnliche Bedeutung".into());
     }
     if d.photo {
-        add(ReasonKind::ImageContent, "Bildinhalt".into());
+        add(ReasonKind::ImageContent, "passendes Motiv".into());
     }
     if let Some(p) = &d.place {
         add(ReasonKind::Place, format!("Ort {}", capitalize(p)));
@@ -270,6 +269,26 @@ fn hit_dto(d: DetailedHit, thumbs: Option<&Thumbs>, offline: &[PathBuf]) -> Sear
         reasons,
         thumbnail_path,
     }
+}
+
+/// "enthält „Kaution“": the query words that name or snippet really show. Others may match elsewhere in
+/// the file, which only the index knows.
+fn contains_label(query: &str, d: &DetailedHit) -> String {
+    let words = |s: &str| -> Vec<String> { s.split(|c: char| !c.is_alphanumeric()).map(str::to_string).collect() };
+    let shown = ascii_fold_lowercase(&format!("{} {}", d.hit.filename, d.snippet.as_deref().unwrap_or_default()));
+    let shown = words(&shown);
+    let mut found: Vec<String> = Vec::new();
+    for w in words(query) {
+        let folded = ascii_fold_lowercase(&w);
+        let hit = folded.len() >= 3 && !is_stopword(&folded) && shown.iter().any(|s| s.starts_with(&folded));
+        if hit && !found.contains(&w) {
+            found.push(w);
+        }
+    }
+    if found.is_empty() {
+        return "passende Wörter".into();
+    }
+    format!("enthält „{}“", found.join("“, „"))
 }
 
 /// Chips for what the parser understood; keys are what the UI sends back in `disabled_priors`.
@@ -376,11 +395,16 @@ mod tests {
             place: Some("bariloche".into()),
             snippet: None,
         };
-        let dto = hit_dto(d.clone(), None, &[]);
-        assert_eq!(hit_dto(d, None, &["/x".into()]).badge, "Laufwerk nicht verbunden · Foto");
+        let dto = hit_dto(d.clone(), "", None, &[]);
+        assert_eq!(hit_dto(d.clone(), "", None, &["/x".into()]).badge, "Laufwerk nicht verbunden · Foto");
         assert_eq!(dto.modality, HitModality::Photo);
         let labels: Vec<_> = dto.reasons.iter().map(|r| r.label.as_str()).collect();
-        assert_eq!(labels, ["Bildinhalt", "Ort Bariloche", "Datum Jan 2019"]);
+        assert_eq!(labels, ["passendes Motiv", "Ort Bariloche", "Datum Jan 2019"]);
+
+        let label = |query: &str| contains_label(query, &DetailedHit { snippet: Some("§ 4 Kaution für die Wohnung".into()), ..d.clone() });
+        assert_eq!(label("die kaution der Wohnungen Lissabon"), "enthält „kaution“");
+        assert_eq!(label("Kaution IMG_1"), "enthält „Kaution“, „IMG“");
+        assert_eq!(label("Lissabon"), "passende Wörter");
 
         let chips = prior_chips(QueryModality::Photo, None, TimeHint { year: Some(2026), season: Some(Season::Summer) });
         let chips: Vec<_> = chips.iter().map(|c| (c.key.as_str(), c.label.as_str())).collect();

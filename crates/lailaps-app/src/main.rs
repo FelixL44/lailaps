@@ -1,7 +1,7 @@
 //! Desktop shell around `ui/` (FEL-231): forwards the window's IPC v2 requests to the local daemon,
 //! opens, previews, reveals or drags out search hits, and runs `lailaps setup | build | daemon` as child
-//! processes. The window gets exactly the commands in `build.rs`; folder choice, re-indexing and the
-//! model download live in the tray menu, their status in a line of the window.
+//! processes. The window gets exactly the commands in `build.rs`; while no search is possible it shows
+//! why and offers the next step (`Status`). The same steps are in the tray menu.
 //! The window has no frame and floats like Spotlight: a hotkey shows it, losing the focus hides it.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -32,7 +32,7 @@ use tauri::{
     AppHandle, LogicalSize, Manager, PhysicalPosition, RunEvent, State, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent,
 };
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tauri_plugin_opener::OpenerExt;
 
@@ -54,6 +54,8 @@ const HOTKEYS: [(&str, &str); 4] = if cfg!(target_os = "macos") {
         ("Ctrl+Shift+Space", "Strg+Umschalt+Leertaste"),
     ]
 };
+/// Where the icon with the menu is, for texts.
+const TRAY: &str = if cfg!(target_os = "macos") { "in der Menüleiste" } else { "im Infobereich" };
 const WIDTH: f64 = 720.0;
 /// Height of the bare search field; the page asks for more once it has something to show.
 const MIN_HEIGHT: f64 = 62.0;
@@ -88,8 +90,60 @@ struct AppState {
     dialog: AtomicBool,
     /// A file is being dragged out. Hiding the window could end that.
     dragging: AtomicBool,
-    /// Last status text, for a page that finishes loading after it was set.
-    status: Mutex<String>,
+    /// The last status, for a page that finishes loading after it was set.
+    status: Mutex<Status>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    #[default]
+    Starting,
+    Ready,
+    /// The user has to do something before the first search.
+    Todo,
+    /// Downloading or reading files; the search is off until then.
+    Working,
+    /// Something went wrong; searching may still work.
+    Failed,
+}
+
+/// What the window says besides results (`showStatus` in `ui/app.js`).
+#[derive(Clone, Default, Serialize)]
+struct Status {
+    state: Phase,
+    title: String,
+    text: String,
+    percent: Option<u8>,
+    /// Buttons: what a click starts, and its label.
+    actions: Vec<(Flow, &'static str)>,
+    /// Technical output, behind "Log anzeigen".
+    log: String,
+    /// One line that goes away by itself.
+    notice: String,
+    /// Label of the hotkey that works right now; `status` fills it in.
+    hotkey: Option<&'static str>,
+}
+
+/// What the buttons in the window can start.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Flow {
+    Download,
+    Folders,
+    Reindex,
+    Restart,
+}
+
+#[tauri::command]
+fn run_flow(app: AppHandle, flow: Flow) {
+    let run = match flow {
+        Flow::Download => download_flow,
+        Flow::Folders => pick_and_reindex_flow,
+        Flow::Reindex => reindex_flow,
+        Flow::Restart => restart_flow,
+    };
+    spawn_flow(&app, run);
 }
 
 #[tauri::command]
@@ -340,12 +394,46 @@ fn load_hotkey(paths: &RuntimePaths) -> usize {
     HOTKEYS.iter().position(|(keys, _)| *keys == saved.trim()).unwrap_or(0)
 }
 
+fn save_hotkey(paths: &RuntimePaths, n: usize) {
+    let _ = paths.ensure_private_index_dir();
+    let _ = std::fs::write(hotkey_file(paths), HOTKEYS[n].0);
+}
+
 /// Switches to hotkey `n`. `false` when another program already owns it; the old one is gone then too,
 /// so the menu never shows a key that does something else.
 fn set_hotkey(app: &AppHandle, n: usize) -> bool {
     let keys = app.global_shortcut();
     let _ = keys.unregister_all();
-    keys.register(HOTKEYS[n].0).is_ok()
+    let free = keys.register(HOTKEYS[n].0).is_ok();
+    app.state::<AppState>().status.lock().unwrap().hotkey = free.then_some(HOTKEYS[n].1);
+    push_status(app);
+    free
+}
+
+/// The saved hotkey, or the first free one when another program has taken it. The user learns about
+/// that at once: without the key the window would seem to be gone.
+fn start_hotkey(app: &AppHandle) -> Option<usize> {
+    let paths = &app.state::<AppState>().paths;
+    let wanted = load_hotkey(paths);
+    if set_hotkey(app, wanted) {
+        return Some(wanted);
+    }
+    let other = (0..HOTKEYS.len()).filter(|n| *n != wanted).find(|n| set_hotkey(app, *n));
+    let taken = HOTKEYS[wanted].1;
+    let text = match other {
+        Some(n) => {
+            save_hotkey(paths, n);
+            format!(
+                "{taken} gehört schon einem anderen Programm. Lailaps öffnest du deshalb mit {}.\n\n\
+                 Ändern kannst du das über das Symbol {TRAY} unter „Tastenkürzel“.",
+                HOTKEYS[n].1
+            )
+        }
+        None => format!("{taken} gehört schon einem anderen Programm. Lailaps öffnest du über das Symbol {TRAY}."),
+    };
+    let app = app.clone();
+    std::thread::spawn(move || tell(&app, &text));
+    other
 }
 
 /// Hits only, regular files only, no executable types. The extension is read from the resolved
@@ -380,7 +468,7 @@ fn ping(endpoint: &str) -> bool {
 /// `lailaps --root <root> <args>`: no shell, no console window.
 fn cli(st: &AppState, args: &[OsString]) -> Command {
     let mut c = Command::new(&st.cli);
-    c.arg("--root").arg(&st.paths.root_dir).args(args);
+    c.arg("--root").arg(&st.paths.root_dir).args(args).env("NO_COLOR", "1"); // its output is read here
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -400,6 +488,7 @@ fn spawn_into(st: &AppState, slot: &Mutex<Option<Child>>, cmd: &mut Command) -> 
     Ok(())
 }
 
+/// The error is the end of the log, for "Log anzeigen".
 fn start_daemon(app: &AppHandle) -> Result<(), String> {
     let st = app.state::<AppState>();
     if ping(&st.paths.ipc_endpoint) {
@@ -417,11 +506,23 @@ fn start_daemon(app: &AppHandle) -> Result<(), String> {
         let exited = st.daemon.lock().unwrap().as_mut().and_then(|c| c.try_wait().ok().flatten());
         if let Some(code) = exited {
             st.daemon.lock().unwrap().take();
-            return Err(format!("Daemon beendet ({code}), Log: {}", log_path.display()));
+            return Err(format!("{}\n{code}", log_end(&std::fs::read_to_string(&log_path).unwrap_or_default())));
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    Err(format!("Daemon antwortet nicht, Log: {}", log_path.display()))
+    Err(log_end(&std::fs::read_to_string(&log_path).unwrap_or_default()))
+}
+
+fn log_end(log: &str) -> String {
+    let lines: Vec<&str> = log.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(40)..].join("\n")
+}
+
+/// Waits until the daemon has loaded its index; `false` when there is none it can use.
+fn has_index(st: &AppState) -> bool {
+    let request = IpcRequest::ListFolders { prefix: String::new(), limit: 1 };
+    let answer = tauri::async_runtime::block_on(send_request(&st.paths.ipc_endpoint, &request));
+    matches!(answer, Ok(IpcResponse::Folders { .. }))
 }
 
 /// Ends everything this app started. An aborted `build` leaves the old index in place, and an
@@ -452,46 +553,94 @@ fn stop_own_daemon(st: &AppState) {
     let _ = child.wait();
 }
 
-/// Runs `lailaps <args>` to completion and returns its last output line; each line shows up as
-/// the status.
-fn run_job(app: &AppHandle, label: &str, args: &[OsString]) -> Result<String, String> {
+const READING: &str = "Schritt 1 von 3: Dateien lesen. Beim ersten Mal kann das bei vielen Dateien lange dauern.";
+const DOWNLOADING: &str = "Einmaliger Download von huggingface.co";
+
+/// The step and percentage an output line of `lailaps setup` or `build` stands for, `None` if it says
+/// nothing new. `file` is the number of the file being downloaded.
+fn progress(line: &str, file: &mut usize) -> Option<(&'static str, Option<u8>)> {
+    // "250/1200 …"; no number before the first ones are done.
+    let share = |rest: &str| {
+        let (done, all) = rest.split(' ').next()?.split_once('/')?;
+        let (done, all): (u64, u64) = (done.parse().ok()?, all.parse().ok()?);
+        (done > 0).then(|| (done * 100 / all.max(1)).min(100) as u8)
+    };
+    if let Some((_, rest)) = line.split_once("text embeddings: ") {
+        return Some(("Schritt 2 von 3: Texte auswerten", share(rest)));
+    }
+    if let Some((_, rest)) = line.split_once("photo embeddings: ") {
+        return Some(("Schritt 3 von 3: Fotos auswerten", share(rest)));
+    }
+    let line = line.trim_start();
+    let number = |s: &str| s.trim().parse::<usize>().ok();
+    // "[ 3/9] [FETCH ] …", then "... 25% (…)"
+    let part = match line.strip_prefix('[').and_then(|l| number(l.split_once('/')?.0)) {
+        Some(n) => {
+            *file = n;
+            0
+        }
+        None => number(line.strip_prefix("... ")?.split_once('%')?.0)?,
+    };
+    let sizes: Vec<u64> = PINNED_ARTIFACTS.iter().map(|a| a.expected_size_bytes).collect();
+    let before: u64 = sizes.iter().take(file.checked_sub(1)?).sum();
+    let done = before + sizes.get(*file - 1)? * part as u64 / 100;
+    Some((DOWNLOADING, Some((done * 100 / sizes.iter().sum::<u64>()) as u8)))
+}
+
+/// Runs `lailaps <args>` to completion and shows how far it is. Returns its last output line, or the
+/// end of its output if it failed.
+fn run_job(app: &AppHandle, title: &str, first_step: &str, args: &[OsString]) -> Result<String, String> {
     let st = app.state::<AppState>();
-    status(app, &format!("{label} …"));
+    let show = |text: &str, percent| {
+        status(app, Status { state: Phase::Working, title: title.into(), text: text.into(), percent, ..Status::default() })
+    };
+    show(first_step, None);
     spawn_into(&st, &st.job, cli(&st, args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()))?;
     let pipes = st.job.lock().unwrap().as_mut().and_then(|c| c.stdout.take().zip(c.stderr.take()));
-    let Some((stdout, mut stderr)) = pipes else { return Err(format!("{label} abgebrochen")) };
+    let Some((stdout, mut stderr)) = pipes else { return Err(String::new()) };
     let err_reader = std::thread::spawn(move || {
         let mut s = String::new();
         let _ = stderr.read_to_string(&mut s);
         s
     });
-    let mut last = String::new();
-    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-        if !line.trim().is_empty() {
-            status(app, &format!("{label}: {}", line.trim()));
-            last = line;
+    let (mut out, mut file) = (Vec::new(), 0);
+    for line in BufReader::new(stdout).lines().map_while(Result::ok).filter(|l| !l.trim().is_empty()) {
+        if let Some((text, percent)) = progress(&line, &mut file) {
+            show(text, percent);
         }
+        out.push(line);
     }
-    let Some(mut child) = st.job.lock().unwrap().take() else { return Err(format!("{label} abgebrochen")) };
+    let Some(mut child) = st.job.lock().unwrap().take() else { return Err(String::new()) };
     let code = child.wait().map_err(|e| e.to_string())?;
     let err = err_reader.join().unwrap_or_default();
     if code.success() {
-        return Ok(last);
+        return Ok(out.pop().unwrap_or_default());
     }
-    let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
-    Err(format!("{label} fehlgeschlagen ({code}): {last}"))
+    Err(log_end(&format!("{}\n{err}\n{code}", out.join("\n"))))
 }
 
-/// Shows `text` in the window until the next status; empty removes the line.
-fn status(app: &AppHandle, text: &str) {
-    *app.state::<AppState>().status.lock().unwrap() = text.to_string();
+/// Shows `new` in the window until the next status.
+fn status(app: &AppHandle, new: Status) {
+    {
+        let st = app.state::<AppState>();
+        let mut now = st.status.lock().unwrap();
+        *now = Status { hotkey: now.hotkey, ..new };
+    }
     push_status(app);
+}
+
+fn ready(app: &AppHandle, notice: String) {
+    status(app, Status { state: Phase::Ready, notice, ..Status::default() });
+}
+
+fn failed(app: &AppHandle, title: &str, text: &str, log: String, actions: Vec<(Flow, &'static str)>) {
+    status(app, Status { state: Phase::Failed, title: title.into(), text: text.into(), log, actions, ..Status::default() });
 }
 
 fn push_status(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
-        let text = serde_json::json!(*app.state::<AppState>().status.lock().unwrap());
-        let _ = w.eval(format!("window.showStatus?.({text})"));
+        let status = serde_json::json!(*app.state::<AppState>().status.lock().unwrap());
+        let _ = w.eval(format!("window.showStatus?.({status})"));
     }
 }
 
@@ -502,11 +651,6 @@ fn dialog<T>(app: &AppHandle, show: impl FnOnce() -> T) -> T {
     let answer = show();
     open.store(false, Ordering::SeqCst);
     answer
-}
-
-fn ask(app: &AppHandle, text: &str, yes: &str, no: &str) -> bool {
-    let buttons = MessageDialogButtons::OkCancelCustom(yes.into(), no.into());
-    dialog(app, || app.dialog().message(text).title(TITLE).buttons(buttons).blocking_show())
 }
 
 fn tell(app: &AppHandle, text: &str) {
@@ -529,23 +673,40 @@ fn missing_models(root: &Path) -> (bool, u64) {
     (any, bytes)
 }
 
-/// Asks before the one networked step, then runs `lailaps setup`. `false` = models still missing.
-fn ensure_models(app: &AppHandle) -> bool {
-    let st = app.state::<AppState>();
-    let (missing, bytes) = missing_models(&st.paths.root_dir);
-    if !missing {
-        return true;
+/// `false` while files for the search are missing; the window then offers the download. That is the one
+/// networked step, so it never starts without a click.
+fn models_ready(app: &AppHandle) -> bool {
+    let root = &app.state::<AppState>().paths.root_dir;
+    let (missing, bytes) = missing_models(root);
+    if bytes == 0 {
+        return !missing || download(app); // at most the place names from the installer, no internet needed
     }
-    let text = format!(
-        "Für die Suche fehlen Modelle. Sie werden einmalig von huggingface.co geladen ({:.1} GB) und \
-         nach {} gespeichert. Danach arbeitet die App ohne Internet.\n\nJetzt herunterladen?",
-        bytes as f64 / 1e9,
-        st.paths.root_dir.display()
+    status(
+        app,
+        Status {
+            state: Phase::Todo,
+            title: format!("Einmalig {} herunterladen", download_size(bytes)),
+            text: format!(
+                "Damit die Suche Texte und Fotos versteht, lädt Lailaps Dateien von huggingface.co nach {}. \
+                 Danach arbeitet alles ohne Internet, und deine Dateien verlassen diesen Computer nie.",
+                root.display()
+            ),
+            actions: vec![(Flow::Download, "Jetzt herunterladen")],
+            ..Status::default()
+        },
     );
-    if !ask(app, &text, "Herunterladen", "Später") {
-        status(app, "Modelle fehlen (Symbol in der Menüleiste › Modelle herunterladen)");
-        return false;
+    false
+}
+
+fn download_size(bytes: u64) -> String {
+    if bytes < 100_000_000 {
+        return format!("{} MB", bytes.div_ceil(1_000_000));
     }
+    format!("{:.1} GB", bytes as f64 / 1e9).replace('.', ",")
+}
+
+fn download(app: &AppHandle) -> bool {
+    let st = app.state::<AppState>();
     // `setup` unpacks the GeoNames table from <root>/assets; the installer ships it as a resource.
     let gz = st.paths.root_dir.join(GEONAMES_GZ);
     if !gz.exists() {
@@ -555,17 +716,18 @@ fn ensure_models(app: &AppHandle) -> bool {
             let _ = std::fs::copy(src, &gz);
         }
     }
-    match run_job(app, "Modelle laden", &["setup".into()]) {
-        Ok(_) => true,
-        Err(e) => {
-            status(app, "Modelle fehlen");
-            tell(app, &e);
-            false
-        }
-    }
+    let Err(log) = run_job(app, "Lailaps macht sich startklar", DOWNLOADING, &["setup".into()]) else { return true };
+    failed(
+        app,
+        "Der Download hat nicht geklappt",
+        "Prüfe die Internetverbindung und den freien Speicherplatz. Fertig geladene Dateien bleiben erhalten.",
+        log,
+        vec![(Flow::Download, "Erneut versuchen")],
+    );
+    false
 }
 
-/// The chosen folders, for "Neu einlesen". Folder names are private, so the file is sealed like the
+/// The chosen folders, for "Ordner neu lesen". Folder names are private, so the file is sealed like the
 /// search index (FEL-226).
 fn folders_file(paths: &RuntimePaths) -> PathBuf {
     paths.index_dir.join("folders.json")
@@ -595,43 +757,73 @@ fn save_folders(paths: &RuntimePaths, key: &IndexKey, folders: &[PathBuf]) -> an
 }
 
 fn pick_folders(app: &AppHandle) -> Option<Vec<PathBuf>> {
-    let picked = dialog(app, || app.dialog().file().set_title("Ordner zum Durchsuchen wählen").blocking_pick_folders())?;
+    let picked = dialog(app, || app.dialog().file().set_title("Ordner zum Durchsuchen wählen").blocking_pick_folders());
+    show_window(app); // the dialog took the focus
+    let picked = picked?;
     let folders: Vec<PathBuf> = picked.into_iter().filter_map(|p| p.into_path().ok()).collect();
     (!folders.is_empty()).then_some(folders)
 }
 
-/// The status after a build, from the last line it printed.
-fn built_text(last_line: &str) -> String {
-    match last_line.strip_prefix(OCR_FAILED_PREFIX).and_then(|rest| rest.split(' ').next()) {
-        Some("1") => "Index aktuell. Bei 1 Bild oder PDF ging die Texterkennung nicht.".into(),
-        Some(n) => format!("Index aktuell. Bei {n} Bildern oder PDFs ging die Texterkennung nicht."),
-        None => "Index aktuell".into(),
+/// What to say after a build, from the last line it printed.
+fn built_text(hotkey: Option<&str>, last_line: &str) -> String {
+    let mut text = "Lailaps ist bereit.".to_string();
+    if let Some(keys) = hotkey {
+        text += &format!(" Mit {keys} jederzeit öffnen.");
     }
+    match last_line.strip_prefix(OCR_FAILED_PREFIX).and_then(|rest| rest.split(' ').next()) {
+        Some("1") => text += " Bei 1 Bild oder PDF ließ sich der Text nicht lesen.",
+        Some(n) => text += &format!(" Bei {n} Bildern oder PDFs ließ sich der Text nicht lesen."),
+        None => {}
+    }
+    text
 }
 
 fn reindex(app: &AppHandle, folders: &[PathBuf]) {
     let st = app.state::<AppState>();
-    if !ensure_models(app) {
+    if !models_ready(app) {
         return;
     }
     // A daemon loads the index once at its start, and daemon plus build together need ~2.7 GB RAM,
     // so ours stops for the build. Someone else's would keep answering from the old index.
     if st.daemon.lock().unwrap().is_none() && ping(&st.paths.ipc_endpoint) {
-        tell(app, "Ein anderer lailaps-Daemon läuft (z. B. aus einem Terminal). Bitte ihn beenden und dann neu einlesen.");
-        return;
+        return failed(
+            app,
+            "Lailaps läuft schon an anderer Stelle",
+            "Beende das andere Lailaps, zum Beispiel in einem Terminal, und versuche es noch einmal.",
+            String::new(),
+            vec![(Flow::Reindex, "Erneut versuchen")],
+        );
     }
     stop_own_daemon(&st);
     let mut args: Vec<OsString> = vec!["build".into(), "--roots".into()];
     args.extend(folders.iter().map(|f| f.clone().into_os_string()));
-    let built = run_job(app, "Einlesen", &args);
+    let built = run_job(app, "Lailaps liest deine Dateien", READING, &args);
     let started = start_daemon(app);
     match (built, started) {
-        (Ok(last), Ok(())) => status(app, &built_text(&last)),
-        (Err(e), _) | (_, Err(e)) => {
-            status(app, "Fehler");
-            tell(app, &e);
+        (Ok(last), Ok(())) if has_index(&st) => {
+            let hotkey = st.status.lock().unwrap().hotkey;
+            ready(app, built_text(hotkey, &last));
         }
+        (Ok(_), Ok(())) => not_started(app, String::new()),
+        (Ok(_), Err(log)) => not_started(app, log),
+        (Err(log), _) => failed(
+            app,
+            "Die Ordner konnten nicht gelesen werden",
+            "Prüfe, ob es sie noch gibt, und versuche es noch einmal. Was schon durchsuchbar war, findest du weiterhin.",
+            log,
+            vec![(Flow::Reindex, "Erneut versuchen"), (Flow::Folders, "Andere Ordner wählen")],
+        ),
     }
+}
+
+fn not_started(app: &AppHandle, log: String) {
+    failed(
+        app,
+        "Die Suche konnte nicht starten",
+        "Versuche es noch einmal. Hilft das nicht, starte den Computer neu.",
+        log,
+        vec![(Flow::Restart, "Erneut versuchen")],
+    );
 }
 
 /// Runs a menu or startup flow off the main thread (dialogs block), one at a time.
@@ -639,36 +831,60 @@ fn spawn_flow(app: &AppHandle, flow: fn(&AppHandle)) {
     let app = app.clone();
     std::thread::spawn(move || {
         if app.state::<AppState>().busy.swap(true, Ordering::SeqCst) {
-            return tell(&app, "Es läuft schon ein Vorgang. Bitte warten, bis er fertig ist.");
+            return tell(&app, "Lailaps ist noch beschäftigt. Warte bitte, bis das fertig ist.");
         }
         flow(&app);
         app.state::<AppState>().busy.store(false, Ordering::SeqCst);
     });
 }
 
+/// Goes as far as it can towards a working search and leaves the next step to the window.
 fn startup_flow(app: &AppHandle) {
     let st = app.state::<AppState>();
-    if !ping(&st.paths.ipc_endpoint) && !ensure_models(app) {
+    if !ping(&st.paths.ipc_endpoint) && !models_ready(app) {
         return;
     }
-    if let Err(e) = start_daemon(app) {
-        status(app, "Daemon nicht gestartet");
-        tell(app, &e);
-        return;
+    if let Err(log) = start_daemon(app) {
+        return not_started(app, log);
     }
-    status(app, "");
-    if load_folders(&st.paths).is_empty()
-        && ask(app, "Noch kein Ordner eingelesen. Jetzt einen Ordner wählen?", "Ordner wählen", "Später")
-    {
-        pick_and_reindex_flow(app);
+    if has_index(&st) {
+        return ready(app, String::new());
     }
+    let folders = load_folders(&st.paths);
+    if !folders.is_empty() {
+        return reindex(app, &folders); // the first reading was cut short, or the index is unusable
+    }
+    status(
+        app,
+        Status {
+            state: Phase::Todo,
+            title: "Noch keine Ordner ausgewählt".into(),
+            text: "Wähle die Ordner, die Lailaps durchsuchen soll, zum Beispiel Dokumente und Bilder. \
+                   Deine Dateien werden nur gelesen, nie verändert."
+                .into(),
+            actions: vec![(Flow::Folders, "Ordner wählen")],
+            ..Status::default()
+        },
+    );
+}
+
+fn download_flow(app: &AppHandle) {
+    if download(app) {
+        startup_flow(app);
+    }
+}
+
+fn restart_flow(app: &AppHandle) {
+    status(app, Status::default());
+    stop_own_daemon(&app.state::<AppState>());
+    startup_flow(app);
 }
 
 fn pick_and_reindex_flow(app: &AppHandle) {
     if let Some(folders) = pick_folders(app) {
         let saved = index_key().and_then(|k| save_folders(&app.state::<AppState>().paths, &k, &folders));
-        if let Err(e) = saved {
-            tell(app, &format!("Die Ordnerauswahl konnte nicht gespeichert werden: {e:#}"));
+        if saved.is_err() {
+            tell(app, "Lailaps konnte sich die Ordner nicht merken. Beim nächsten Mal musst du sie noch einmal wählen.");
         }
         reindex(app, &folders);
     }
@@ -683,9 +899,11 @@ fn reindex_flow(app: &AppHandle) {
 }
 
 fn setup_flow(app: &AppHandle) {
-    if ensure_models(app) {
-        status(app, "Modelle vollständig");
+    startup_flow(app);
+    if app.state::<AppState>().status.lock().unwrap().state != Phase::Ready {
+        return;
     }
+    ready(app, "Es ist schon alles heruntergeladen.".into());
 }
 
 fn main() {
@@ -704,7 +922,7 @@ fn main() {
         preview: Mutex::new(None),
         dialog: AtomicBool::new(false),
         dragging: AtomicBool::new(false),
-        status: Mutex::new(String::new()),
+        status: Mutex::new(Status::default()),
     };
 
     let builder = tauri::Builder::default();
@@ -725,7 +943,8 @@ fn main() {
         )
         .manage(state)
         .invoke_handler(tauri::generate_handler![
-            ipc, open_path, reveal_path, preview_path, drag_path, load_home, save_home, hide_window, fit_window
+            ipc, open_path, reveal_path, preview_path, drag_path, load_home, save_home, hide_window, fit_window,
+            run_flow
         ])
         .setup(|app| {
             #[cfg(target_os = "macos")]
@@ -772,12 +991,11 @@ fn main() {
                 _ => {}
             });
 
-            let chosen = load_hotkey(&app.state::<AppState>().paths);
-            let free = set_hotkey(app.handle(), chosen);
+            let active = start_hotkey(app.handle());
             let hotkeys: Vec<CheckMenuItem<_>> = HOTKEYS
                 .iter()
                 .enumerate()
-                .map(|(n, (keys, label))| CheckMenuItem::with_id(app, *keys, *label, true, free && n == chosen, None::<&str>))
+                .map(|(n, (keys, label))| CheckMenuItem::with_id(app, *keys, *label, true, active == Some(n), None::<&str>))
                 .collect::<Result<_, _>>()?;
             let hotkey_menu = Submenu::new(app, "Tastenkürzel", true)?;
             for item in &hotkeys {
@@ -793,9 +1011,9 @@ fn main() {
                     &hotkey_menu,
                     &login,
                     &PredefinedMenuItem::separator(app)?,
-                    &item("pick", "Ordner wählen und einlesen …")?,
-                    &item("reindex", "Neu einlesen")?,
-                    &item("setup", "Modelle herunterladen …")?,
+                    &item("pick", "Ordner wählen …")?,
+                    &item("reindex", "Ordner neu lesen")?,
+                    &item("setup", "Fehlende Dateien herunterladen …")?,
                     &PredefinedMenuItem::separator(app)?,
                     &item("quit", "Beenden")?,
                 ],
@@ -819,8 +1037,14 @@ fn main() {
                 .on_menu_event(move |app, ev| match ev.id().as_ref() {
                     "show" => show_window(app),
                     "pick" => spawn_flow(app, pick_and_reindex_flow),
-                    "reindex" => spawn_flow(app, reindex_flow),
-                    "setup" => spawn_flow(app, setup_flow),
+                    "reindex" => {
+                        show_window(app); // the progress is there
+                        spawn_flow(app, reindex_flow);
+                    }
+                    "setup" => {
+                        show_window(app);
+                        spawn_flow(app, setup_flow);
+                    }
                     "login" => {
                         // The click has already turned the check mark over: that is what the user wants.
                         let result = autostart::set(login.is_checked().unwrap_or(false));
@@ -838,11 +1062,12 @@ fn main() {
                             let _ = item.set_checked(ok && i == n);
                         }
                         if ok {
-                            let paths = &app.state::<AppState>().paths;
-                            let _ = paths.ensure_private_index_dir();
-                            let _ = std::fs::write(hotkey_file(paths), keys);
+                            save_hotkey(&app.state::<AppState>().paths, n);
                         } else {
-                            spawn_flow(app, |app| tell(app, "Dieses Tastenkürzel gehört schon einem anderen Programm. Bitte ein anderes wählen."));
+                            let app = app.clone();
+                            std::thread::spawn(move || {
+                                tell(&app, "Dieses Tastenkürzel gehört schon einem anderen Programm. Wähle bitte ein anderes.")
+                            });
                         }
                     }
                 })
@@ -873,9 +1098,34 @@ mod tests {
     #[test]
     fn status_after_a_build_counts_failed_text_recognition() {
         let line = |n| format!("{OCR_FAILED_PREFIX}{n} image(s)/PDF(s): …");
-        assert_eq!(built_text("Done in 3 s: 12 files"), "Index aktuell");
-        assert!(built_text(&line(1)).contains("Bei 1 Bild oder PDF"));
-        assert!(built_text(&line(17)).contains("Bei 17 Bildern oder PDFs"));
+        assert_eq!(built_text(Some("⌥ Leertaste"), "Done in 3 s: 12 files"), "Lailaps ist bereit. Mit ⌥ Leertaste jederzeit öffnen.");
+        assert!(built_text(None, &line(1)).starts_with("Lailaps ist bereit. Bei 1 Bild oder PDF"));
+        assert!(built_text(None, &line(17)).contains("Bei 17 Bildern oder PDFs"));
+    }
+
+    #[test]
+    fn download_size_is_never_zero() {
+        assert_eq!(download_size(1_143_000_000), "1,1 GB");
+        assert_eq!(download_size(34_363_474), "35 MB");
+        assert_eq!(download_size(435), "1 MB");
+    }
+
+    /// The lines are printed in `lailaps-cli/src/setup.rs` and `lailaps-ingest`.
+    #[test]
+    fn program_output_becomes_a_step_and_a_percentage() {
+        let mut file = 0;
+        let mut percent = |line: &str| progress(line, &mut file).map(|(_, p)| p);
+        assert_eq!(percent("Indexing 1 folder(s) – 100 % local; this can take a while"), None);
+        assert_eq!(percent("2026-12-31T10:00:00Z  INFO text embeddings: 0/900 chunks (12 docs)"), Some(None));
+        assert_eq!(percent("2026-12-31T10:00:00Z  INFO text embeddings: 250/1000 chunks (12 docs)"), Some(Some(25)));
+        assert_eq!(percent("2026-12-31T10:00:00Z  INFO photo embeddings: 500/1000"), Some(Some(50)));
+        assert_eq!(percent("           ...  25% (1.0 / 4.0 MiB @ 1.0 MiB/s)"), None, "no file started");
+        assert_eq!(percent("  [ 1/9] [CACHED] siglip2-config             (0.00 MiB, sha256=e43a9f7692d3…)"), Some(Some(0)));
+        let start = percent("  [ 8/9] [FETCH ] qwen3-embedding            (609.54 MiB)").unwrap().unwrap();
+        let half = percent("           ...  50% (304.8 / 609.5 MiB @ 11.2 MiB/s)").unwrap().unwrap();
+        assert!(0 < start && start < half && half < 100, "{start} {half}");
+        assert_eq!(percent("           [PIN OK] qwen3-embedding  sha256=0123456789abcdef… (54.1s)"), None);
+        assert_eq!(percent("  [99/99] [FETCH ] unknown"), None);
     }
 
     #[test]

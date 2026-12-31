@@ -67,8 +67,8 @@
     return { terms, priors: priors.filter(p => !seen.has(p.key) && seen.add(p.key)) };
   }
 
-  const FIELDS = [['file', 3, 'filename', () => 'Dateiname'], ['visual', 2.2, 'image_content', () => 'Bildinhalt'], ['ocr', 1.8, 'ocr', () => 'Texterkennung'],
-    ['text', 1.7, 'text', it => it.page ? (it.kind === 'slides' ? 'Folie ' : 'Text S. ') + it.page : 'Text'], ['place', 2, 'place', it => 'Ort ' + it.place],
+  const FIELDS = [['file', 3, 'filename', (it, t) => 'enthält „' + t + '“'], ['visual', 2.2, 'image_content', () => 'passendes Motiv'], ['ocr', 1.8, 'ocr', (it, t) => 'enthält „' + t + '“'],
+    ['text', 1.7, 'text', (it, t) => 'enthält „' + t + '“'], ['place', 2, 'place', it => 'Ort ' + it.place],
     ['folder', 0.8, 'folder', () => 'Ordner']];
 
   function score(it, terms, priors, disabled) {
@@ -79,7 +79,7 @@
         if (!it[f]) continue;
         const ws = f === 'folder' ? words(segs(it.folder).pop()) : words(it[f]);
         const m = ws.includes(t) ? 1 : ws.some(x => t.length >= 2 && x.startsWith(t)) ? 0.7 : 0;
-        if (m * w > best) { best = m * w; bestReason = { kind, label: label(it) }; }
+        if (m * w > best) { best = m * w; bestReason = { kind, label: label(it, t) }; }
       }
       if (best) { s += best; hit++; reasons.set(bestReason.label, bestReason); }
     }

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-run-flow"
+description = "Enables the run_flow command without any pre-configured scope."
+commands.allow = ["run_flow"]
+
+[[permission]]
+identifier = "deny-run-flow"
+description = "Denies the run_flow command without any pre-configured scope."
+commands.deny = ["run_flow"]

@@ -142,7 +142,7 @@ The interface in `ui/` is plain HTML and JavaScript. Outside the app it answers 
 
 ```bash
 python3 -m http.server 8765 -d ui     # http://localhost:8765
-cargo test -p lailaps-ipc fixture_matches_contract && node ui/contract.test.mjs
+cargo test -p lailaps-ipc fixture_matches_contract && node ui/contract.test.mjs && node ui/window.test.mjs
 ```
 
 ### Contribute

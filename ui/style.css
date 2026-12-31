@@ -88,9 +88,11 @@ body {
   width: 18px; height: 18px; border-radius: 4px; display: grid; place-items: center; opacity: .7;
 }
 .scope button:hover, .prior button:hover { opacity: 1; background: var(--chip); }
-.scope button:focus-visible, .prior button:focus-visible, .ex:focus-visible { outline: 2px solid var(--sel); outline-offset: 1px; }
+.folders { flex: none; width: 34px; height: 34px; padding: 0; border: 0; border-radius: 8px; display: grid; place-items: center; background: transparent; color: var(--muted); cursor: pointer; }
+.folders:hover { background: var(--chip); color: var(--fg); }
+.scope button:focus-visible, .prior button:focus-visible, .ex:focus-visible, .folders:focus-visible, .btn:focus-visible, .acts button:focus-visible, summary:focus-visible { outline: 2px solid var(--sel); outline-offset: 1px; }
 
-.status { padding: 0 18px 12px 50px; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.status { padding: 0 18px 12px 50px; font-size: 13px; color: var(--muted); }
 
 .body { border-top: 1px solid var(--divider); }
 .body[hidden] { display: none; }
@@ -103,12 +105,17 @@ body {
 .sec { font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); padding: 10px 10px 6px; }
 .strip { display: flex; gap: 8px; padding: 2px 6px 6px; overflow-x: auto; }
 .tile { flex: none; width: 92px; border-radius: 10px; padding: 4px; cursor: default; border: 2px solid transparent; }
-.tile img { display: block; width: 100%; aspect-ratio: 1; border-radius: 7px; object-fit: cover; }
+.tile img, .tile .nopic { display: block; width: 100%; aspect-ratio: 1; border-radius: 7px; object-fit: cover; }
 .tile span { display: block; font-size: 11px; color: var(--muted); margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tile.on { border-color: var(--sel); background: var(--sel-soft); }
 .row { display: grid; grid-template-columns: 28px minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 5px 10px; border-radius: 8px; cursor: default; }
+.row:hover, .tile:hover { background: var(--chip); }
 .row .ico { width: 28px; height: 28px; }
-.row .ico img { width: 28px; height: 28px; border-radius: 5px; object-fit: cover; display: block; }
+.row .ico img, .row .nopic { width: 28px; height: 28px; border-radius: 5px; object-fit: cover; display: block; }
+.nopic, .row .nopic, .tile .nopic { display: grid; place-items: center; background: var(--chip); color: var(--muted); }
+.nopic svg { width: 45%; max-width: 48px; }
+.row .nopic svg { width: 70%; }
+.row.on .nopic { background: rgba(255, 255, 255, 0.2); color: inherit; }
 .row .ico .doc-ico { width: 22px; height: 28px; }
 .hk { font: 500 11px/1 var(--font); color: var(--faint); font-variant-numeric: tabular-nums; display: inline-flex; gap: 6px; align-items: center; }
 .row.on .hk { color: rgba(255, 255, 255, 0.75); }
@@ -124,7 +131,9 @@ mark { background: var(--mark); color: inherit; border-radius: 3px; padding: 0 1
 .doc-ico b { position: absolute; left: -3px; bottom: 5px; font: 700 7.5px/1 var(--font); color: #fff; padding: 2px 3px; border-radius: 2px; letter-spacing: .02em; }
 
 .peek { border-left: 1px solid var(--divider); padding: 16px; display: flex; flex-direction: column; gap: 10px; min-width: 0; max-height: 420px; overflow-y: auto; }
-.peek .big img { width: 100%; border-radius: 10px; display: block; aspect-ratio: 4 / 3; object-fit: cover; }
+.big img, .big .nopic { width: 100%; border-radius: 10px; aspect-ratio: 4 / 3; object-fit: cover; }
+.big img { display: block; }
+.peek .btn { align-self: flex-start; font-size: 12px; padding: 4px 9px; }
 .page { background: var(--paper); color: #2a2c31; border-radius: 6px; padding: 12px; font-size: 10.5px; line-height: 1.45; border: 1px solid var(--paper-line); aspect-ratio: 4 / 3; overflow: hidden; }
 .page .ln { height: 5px; border-radius: 3px; background: #e3e5ea; margin: 5px 0; }
 .page p { margin: 6px 0; }
@@ -143,11 +152,40 @@ mark { background: var(--mark); color: inherit; border-radius: 3px; padding: 0 1
 .sugg .row { grid-template-columns: 32px minmax(0, 1fr) auto; }
 
 .empty { padding: 22px 18px; font-size: 14px; color: var(--muted); }
-.empty button { border: 0; background: var(--chip); color: var(--chip-fg); font: inherit; padding: 4px 10px; border-radius: 6px; cursor: pointer; margin-left: 4px; }
+.btn { border: 0; background: var(--chip); color: var(--chip-fg); font: 500 13px/1.3 var(--font); padding: 6px 12px; border-radius: 7px; cursor: pointer; }
+.btn:hover { background: color-mix(in srgb, var(--fg) 16%, transparent); }
+.btn.main { background: var(--sel); color: var(--sel-fg); }
+.btn.main:hover { background: color-mix(in srgb, var(--sel) 86%, #000); }
+
+/* In place of results: setup, reading files, errors, first use, nothing found. */
+.state { display: flex; gap: 20px; align-items: center; padding: 20px 22px 22px 18px; font-size: 13.5px; line-height: 1.5; color: var(--muted); }
+.state > div { flex: 1; min-width: 0; }
+.state h2 { margin: 0; font-size: 16px; font-weight: 600; line-height: 1.3; color: var(--fg); }
+.state p { margin: 4px 0 0; max-width: 62ch; text-wrap: pretty; overflow-wrap: anywhere; }
+.state kbd { font: 600 12px/1 var(--font); background: var(--chip); color: var(--chip-fg); border-radius: 5px; padding: 3px 6px; white-space: nowrap; }
+.dog { display: block; width: 100px; height: 100px; image-rendering: pixelated; }
+.btns { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+.btns:last-child { margin-bottom: 0; }
+.load { display: flex; align-items: center; gap: 10px; margin: 8px 0; min-height: 20px; color: var(--fg); font-variant-numeric: tabular-nums; }
+.load progress { flex: 1; max-width: 340px; height: 6px; -webkit-appearance: none; appearance: none; border: 0; border-radius: 3px; overflow: hidden; background: var(--chip); }
+.load progress::-webkit-progress-bar { background: var(--chip); }
+.load progress::-webkit-progress-value { background: var(--sel); border-radius: 3px; transition: width .3s ease-out; }
+/* No number yet: a part of the bar moves to and fro. */
+.load progress:indeterminate { background: linear-gradient(var(--sel), var(--sel)) 0 0 / 30% 100% no-repeat var(--chip); }
+.load progress:indeterminate::-webkit-progress-bar { background: transparent; }
+@media (prefers-reduced-motion: no-preference) { .load progress:indeterminate { animation: search 1.6s ease-in-out infinite alternate; } }
+@keyframes search { to { background-position: 100% 0; } }
+.state details { margin-top: 10px; }
+.state summary { cursor: pointer; width: fit-content; border-radius: 4px; }
+.state pre { margin: 6px 0 0; padding: 10px; max-height: 180px; overflow: auto; font: 11px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; background: var(--chip); color: var(--chip-fg); border-radius: 7px; user-select: text; -webkit-user-select: text; }
 
 .foot { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; padding: 7px 18px; border-top: 1px solid var(--divider); font-size: 11.5px; color: var(--muted); }
 .foot kbd { font: 600 10.5px/1 var(--font); background: var(--chip); color: var(--chip-fg); border-radius: 4px; padding: 2px 5px; margin-right: 3px; }
 .keys { display: flex; gap: 12px; flex-wrap: wrap; }
+.acts { display: flex; gap: 2px; margin-right: -8px; }
+.acts button { display: inline-flex; align-items: center; gap: 6px; border: 0; background: transparent; color: var(--fg); font: 500 12px/1 var(--font); padding: 5px 8px; border-radius: 6px; cursor: pointer; white-space: nowrap; }
+.acts button:hover { background: var(--chip); }
+.acts kbd { margin: 0; }
 .stage { display: inline-flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
 
 .helper { width: min(700px, 100%); background: var(--helper); color: var(--helper-fg); border-radius: 14px; padding: 14px 18px; font-size: 13px; line-height: 1.5;
@@ -192,7 +230,9 @@ mark { background: var(--mark); color: inherit; border-radius: 3px; padding: 0 1
   .cols { grid-template-columns: minmax(0, 1fr); }
   .peek { display: none; }
   #q { font-size: 19px; }
-  .keys { display: none; }
+  .keys, .acts kbd { display: none; }
+  .state { flex-direction: column; align-items: flex-start; }
+  .state > div { width: 100%; }
 }
 @media (prefers-reduced-motion: reduce) { .panel { transition: none; } }
 /* In the app the window is the panel: the system draws the glass, the shadow and the round corners. */

@@ -150,7 +150,7 @@ async fn download_and_verify_https(
     let mut writer = BufWriter::with_capacity(1024 * 1024, file);
     let mut hasher = Sha256::new();
     let mut downloaded: u64 = 0;
-    let mut next_progress_pct: u64 = 25;
+    let mut next_progress_pct: u64 = 5; // small steps: the app shows them as its progress bar
 
     let mut stream = resp.bytes_stream();
     while let Some(chunk_res) = stream.next().await {
@@ -171,7 +171,7 @@ async fn download_and_verify_https(
                     mib,
                     speed
                 );
-                next_progress_pct += 25;
+                next_progress_pct = pct + 5;
             }
         }
     }
