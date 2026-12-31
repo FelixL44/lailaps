@@ -31,11 +31,6 @@ You remember "the enrolment certificate from the university in Mexico". The file
 is written in Spanish. You remember "the dog in the snow, 2019". The photo is called `IMG_4021.HEIC`. Lailaps is built for
 exactly this gap. It is named after the hound in Greek myth that always caught what it hunted.
 
-<p align="center">
-  <img src="docs/demo.gif" width="800" alt="Two searches in Lailaps. “Studienbescheinigung mexiko” puts the Spanish certificate constancia_udg_2024.pdf first, “Strandfoto mexiko” puts a beach picture from Cancún first.">
-  <br><sub>A German search finds a Spanish certificate, then a beach picture by content and place. All files are synthetic.</sub>
-</p>
-
 ## What you can type
 
 | You type | It finds |
